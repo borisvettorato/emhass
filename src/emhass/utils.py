@@ -62,6 +62,7 @@ from emhass.coordinator.site import (
     site_problem,
     site_token_secret_usable,
 )
+from emhass.persistence import load_json_blob
 
 if TYPE_CHECKING:
     from emhass.machine_learning_forecaster import MLForecaster
@@ -3187,6 +3188,17 @@ async def treat_runtimeparams(
             )
         for batt_param_name in BATT_WEIGHT_PARAMS:
             check_batt_weight_params(num_batteries, params["optim_conf"], batt_param_name, logger)
+
+        # Re-normalise the per-phase array params the same way, after any
+        # runtime override of number_of_phases/number_of_batteries.
+        num_phases = validate_num_phases(params["plant_conf"], logger)
+        check_phase_array_params(num_batteries, params["plant_conf"], "", "battery_phase", logger)
+        check_phase_array_params(
+            num_phases, params["plant_conf"], 4000, "maximum_power_from_grid_per_phase", logger
+        )
+        check_phase_array_params(
+            num_phases, params["plant_conf"], 4000, "maximum_power_to_grid_per_phase", logger
+        )
         check_batt_charge_derating(
             num_batteries, params["plant_conf"], "battery_charge_power_derating", logger
         )
@@ -6038,6 +6050,38 @@ def compute_forecast_metrics(
     }
 
 
+def get_room_temp_test_plot_html(df_plot: pd.DataFrame, room_name: str) -> str:
+    """
+    Render one room's train/test/predicted temperature DataFrame as an
+    embeddable Plotly HTML div.
+
+    df_plot's columns must be exactly "train"/"test"/"pred" (see
+    command_line.py's refit_arx_model/tune_arx_model honest-test-report
+    block, which builds this DataFrame from the same never-touched-for-
+    decisions held-out test split already used to report room_temp_test_mae_c) -
+    the same df.plot()-based pattern get_injection_dict_forecast_model_fit
+    already uses for the load forecaster's own train/test/pred chart, so a
+    room's temperature fit reads the same way on the dashboard as the load
+    model's fit does.
+
+    :param df_plot: DataFrame indexed by timestamp with columns "train"
+        (actual temperature during the train+val period), "test" (actual
+        temperature during the held-out test period), "pred" (predicted
+        temperature during that same test period) - cells outside a
+        column's own segment are NaN, which df.plot() renders as a gap.
+    :type df_plot: pd.DataFrame
+    :param room_name: Room name, used in the y-axis title.
+    :type room_name: str
+    :return: An HTML string embedding the Plotly figure.
+    :rtype: str
+    """
+    fig = df_plot.plot()
+    fig.layout.template = "presentation"
+    fig.update_yaxes(title_text=f"{room_name} temperature (°C)")
+    fig.update_xaxes(title_text="Time")
+    return fig.to_html(full_html=False, default_width="75%")
+
+
 def get_injection_dict_forecast_model_fit(df_fit_pred: pd.DataFrame, mlf: MLForecaster) -> dict:
     """
     Build a dictionary with graphs and tables for the webui for special MLF fit case.
@@ -8626,6 +8670,11 @@ async def build_params(
         check_deferrable_load_groups(
             params["optim_conf"], params["plant_conf"], config_file=True, logger=logger
         )
+        _normalize_deferrable_load_categories(params, logger)
+        await _append_boiler_thermal_battery_loads(params, logger, emhass_conf)
+        await _append_room_thermal_loads(params, logger, emhass_conf)
+        await _append_ev_deferrable_loads(params, logger)
+        await _resolve_manual_committed_loads(params, logger)
     else:
         logger.warning("unable to obtain parameter: number_of_deferrable_loads")
 
@@ -8646,6 +8695,17 @@ async def build_params(
         check_batt_weight_params(num_batteries, params["optim_conf"], batt_param_name, logger)
     check_batt_charge_derating(
         num_batteries, params["plant_conf"], "battery_charge_power_derating", logger
+    )
+
+    # Normalise the per-phase array params (number_of_phases, #phase-balance)
+    # the same way, right after the per-battery pass above.
+    num_phases = validate_num_phases(params["plant_conf"], logger)
+    check_phase_array_params(num_batteries, params["plant_conf"], "", "battery_phase", logger)
+    check_phase_array_params(
+        num_phases, params["plant_conf"], 4000, "maximum_power_from_grid_per_phase", logger
+    )
+    check_phase_array_params(
+        num_phases, params["plant_conf"], 4000, "maximum_power_to_grid_per_phase", logger
     )
     # Per-inverter parameters (#1150). Never raises here: an unusable value is logged and
     # left for treat_runtimeparams to refuse, so /get-config and startup stay up and the
@@ -8784,6 +8844,29 @@ async def build_params(
     if any(x in secret_params for x in params["retrieve_hass_conf"].values()):
         logger.warning("Some secret parameters values are still matching their defaults")
 
+    # room_load_indices/manual_load_indices/ev_load_indices (set by
+    # _append_room_thermal_loads / _resolve_manual_committed_loads /
+    # _append_ev_deferrable_loads above) must survive the passed_data reset
+    # below - they're build-time-resolved index maps later stages (schedule
+    # flattening, sensor readback, publishing) need, not a runtime override.
+    # custom_ev_charge_mode_target_id/custom_ev_phase_target_id are also
+    # preserved here: unlike custom_predicted_temperature_id/
+    # custom_heating_demand_id, treat_runtimeparams's default_passed_dict
+    # never rebuilds these two, so losing them here would silently break
+    # _publish_ev_targets (empty entity list, nothing posted, no error).
+    _preserved_passed_data = {
+        k: v
+        for k, v in (params.get("passed_data") or {}).items()
+        if k
+        in (
+            "room_load_indices",
+            "manual_load_indices",
+            "ev_load_indices",
+            "custom_ev_charge_mode_target_id",
+            "custom_ev_phase_target_id",
+        )
+    }
+
     # Set empty dict objects for params passed_data
     # To be latter populated with runtime parameters (treat_runtimeparams)
     params["passed_data"] = {
@@ -8811,6 +8894,7 @@ async def build_params(
         "alpha": None,
         "beta": None,
     }
+    params["passed_data"].update(_preserved_passed_data)
 
     # Canonicalise the structural multi-component capacity-charge params (#540
     # Part B) so a config-UI-serialised singleton list / empty list is
@@ -9268,6 +9352,2160 @@ def check_batt_params(
         return coerced
     parameter[parameter_name] = [coerced] * num_batteries
     return parameter[parameter_name]
+
+
+def calculate_shaded_window_irradiance(
+    dni: np.ndarray | pd.Series,
+    dhi: np.ndarray | pd.Series,
+    blind_position: float,
+    blind_type: str,
+    solar_elevation_deg: np.ndarray | pd.Series | None = None,
+    awning_elevation_low_deg: float = 20.0,
+    awning_elevation_high_deg: float = 45.0,
+) -> np.ndarray:
+    """
+    Decompose solar irradiance into direct (DNI) and diffuse (DHI) components
+    and apply a room's sun-shading device to the direct component only - the
+    diffuse component (arriving from the whole sky dome) is never attenuated
+    by either shading type modelled here.
+
+    Two shading types, matching how they physically behave:
+      - "screen": sits flush on the window glass. Blocks a fraction of the
+        direct component equal to its own position (0=open, 1=fully closed),
+        regardless of the sun's angle.
+      - "awning" (e.g. a "knikarmscherm"): projects outward above the
+        window. Only blocks direct sun once the sun is high enough in the
+        sky - negligible effect at low solar elevation (early morning, late
+        evening, winter), full effect above ``awning_elevation_high_deg``,
+        linearly ramping in between. Requires ``solar_elevation_deg``; when
+        not supplied, degrades to zero shading effect (the safe/conservative
+        default direction used throughout this codebase when an optional
+        signal isn't wired) rather than raising.
+      - "none" (or unset): no shading applied at all.
+
+    The result is meant to replace a raw GHI reading as the
+    ``solar_irradiance_forecast`` input to :func:`calculate_heating_demand_physics`
+    - that function's own signature/contract is unchanged by this addition.
+
+    :param dni: Direct Normal Irradiance forecast, W/m² per timestep.
+    :param dhi: Diffuse Horizontal Irradiance forecast, W/m² per timestep.
+        Must be the same length as ``dni``.
+    :param blind_position: Current shading position, 0 (fully open, no
+        shading) to 1 (fully closed, maximum shading).
+    :param blind_type: One of "none", "screen", "awning".
+    :param solar_elevation_deg: Solar elevation angle forecast, degrees.
+        Only used when ``blind_type == "awning"``. Must be the same length
+        as ``dni`` when supplied.
+    :param awning_elevation_low_deg: Elevation below which an awning has no
+        shading effect at all.
+    :param awning_elevation_high_deg: Elevation above which an awning is at
+        full shading effectiveness.
+    :return: Effective irradiance array (W/m²), same length as ``dni``.
+    """
+    dni_arr = np.asarray(dni, dtype=float)
+    dhi_arr = np.asarray(dhi, dtype=float)
+    if dni_arr.shape != dhi_arr.shape:
+        raise ValueError(
+            f"calculate_shaded_window_irradiance: dni (length {dni_arr.shape}) and "
+            f"dhi (length {dhi_arr.shape}) must be the same length"
+        )
+    if not (0.0 <= blind_position <= 1.0):
+        raise ValueError(
+            f"calculate_shaded_window_irradiance: blind_position must be in [0, 1], "
+            f"got {blind_position}"
+        )
+    blind_type_norm = str(blind_type or "none").strip().lower()
+
+    if blind_type_norm == "none":
+        direct_block_fraction = 0.0
+    elif blind_type_norm == "screen":
+        direct_block_fraction = blind_position
+    elif blind_type_norm == "awning":
+        if solar_elevation_deg is None:
+            direct_block_fraction = 0.0
+        else:
+            elev_arr = np.asarray(solar_elevation_deg, dtype=float)
+            if elev_arr.shape != dni_arr.shape:
+                raise ValueError(
+                    f"calculate_shaded_window_irradiance: solar_elevation_deg (length "
+                    f"{elev_arr.shape}) must match dni/dhi (length {dni_arr.shape})"
+                )
+            if awning_elevation_high_deg <= awning_elevation_low_deg:
+                raise ValueError(
+                    "calculate_shaded_window_irradiance: awning_elevation_high_deg must "
+                    "be > awning_elevation_low_deg"
+                )
+            elevation_factor = np.clip(
+                (elev_arr - awning_elevation_low_deg)
+                / (awning_elevation_high_deg - awning_elevation_low_deg),
+                0.0,
+                1.0,
+            )
+            direct_block_fraction = blind_position * elevation_factor
+    else:
+        raise ValueError(
+            f"calculate_shaded_window_irradiance: unrecognized blind_type '{blind_type}' "
+            "(expected 'none', 'screen', or 'awning')"
+        )
+
+    return dni_arr * (1.0 - direct_block_fraction) + dhi_arr
+
+
+def simulate_physics_room_temperature_trajectory(
+    initial_temp: float,
+    duty: np.ndarray,
+    outdoor_temp: np.ndarray,
+    nominal_power_w: float,
+    dt_hours: float,
+    density: float = 2400.0,
+    heat_capacity: float = 0.88,
+    volume: float = 15.0,
+    base_loss: float = 0.045,
+    supply_temperature: float = 35.0,
+    carnot_efficiency: float = 0.4,
+    heating_demand_kwh: np.ndarray | None = None,
+    sense: str = "heat",
+) -> np.ndarray:
+    """Open-loop, recursive simulation of the SAME physics/RC recurrence
+    optimization.py::_add_thermal_battery_constraints uses for real
+    dispatch (no-thermal-inertia form, the only one
+    utils.py::_append_room_thermal_loads's own auto-generated rooms ever
+    use - they never set thermal_inertia_time_constant):
+
+        T[t+1] = T[t] + conversion * (sense_coeff * COP[t]*P[t]/1000*dt_hours
+                                       - heating_demand_kwh[t] - thermal_loss[t])
+
+    Given a KNOWN duty trajectory (not solved for - this simulates forward
+    from history, it never touches the optimizer), used by
+    command_line.py::refit_arx_model to score "what would
+    the physics/simple model have predicted for this room" over the same
+    holdout window the self-learning fit is scored on, so a room's fitted
+    dispatch coefficients are only ever deployed where they're genuinely
+    more accurate than the physics fallback - not just individually
+    "good enough" against an arbitrary absolute threshold.
+
+    ``duty`` and ``outdoor_temp`` must be the SAME arrays (same length,
+    same alignment) used to score the self-learning model, for a fair
+    apples-to-apples comparison. ``heating_demand_kwh`` defaults to zero
+    for every timestep, matching heatpump_model_family="simple" (the
+    default) - _append_room_thermal_loads never gives its auto-generated
+    rooms an ongoing-loss demand model unless "physics" family is
+    explicitly configured, in which case the caller should precompute it
+    via calculate_heating_demand_physics and pass it in here.
+
+    :return: Simulated temperature trajectory, same length as duty/outdoor_temp.
+    """
+    n = len(duty)
+    if density <= 0 or heat_capacity <= 0 or volume <= 0:
+        raise ValueError(
+            f"simulate_physics_room_temperature_trajectory requires positive density "
+            f"({density}), heat_capacity ({heat_capacity}), and volume ({volume})"
+        )
+    conversion = 3600.0 / (density * heat_capacity * volume)
+    sense = normalize_heat_cool_mode(
+        sense, field_name="sense", context="simulate_physics_room_temperature_trajectory"
+    )
+    sense_coeff = 1.0 if sense == "heat" else -1.0
+
+    cop_hc = {"supply_temperature": supply_temperature, "carnot_efficiency": carnot_efficiency, "sense": sense}
+    cops = resolve_thermal_battery_cop(cop_hc, outdoor_temp, length=n)
+    thermal_losses = calculate_thermal_loss_signed(
+        outdoor_temperature_forecast=outdoor_temp, indoor_temperature=initial_temp, base_loss=base_loss
+    )
+    demand = (
+        np.asarray(heating_demand_kwh, dtype=float) if heating_demand_kwh is not None else np.zeros(n)
+    )
+    power_w = np.asarray(duty, dtype=float) * nominal_power_w
+
+    temp = np.zeros(n)
+    temp[0] = initial_temp
+    for t in range(n - 1):
+        heat_in_kwh = cops[t] * power_w[t] / 1000.0 * dt_hours
+        temp[t + 1] = temp[t] + conversion * (sense_coeff * heat_in_kwh - demand[t] - thermal_losses[t])
+    return temp
+
+
+_AUTO_LOAD_ARRAY_KEYS = (
+    "nominal_power_of_deferrable_loads",
+    "minimum_power_of_deferrable_loads",
+    "operating_hours_of_each_deferrable_load",
+    "start_timesteps_of_each_deferrable_load",
+    "end_timesteps_of_each_deferrable_load",
+    "set_deferrable_startup_penalty",
+    "set_deferrable_load_single_constant",
+    "treat_deferrable_load_as_semi_cont",
+    "load_type",
+    "load_dispatch_mode",
+    "required_energy_kwh_of_each_deferrable_load",
+    "load_phase",
+)
+
+# Every remaining per-load array the "Deferrable Loads" config-page section
+# drives (configuration_script.js's own setupIndexedSectionTabs targetParamIds
+# list for that section) that _AUTO_LOAD_ARRAY_KEYS above doesn't already
+# cover - kept as one explicit tuple, same rationale, so
+# _prune_orphaned_deferrable_load_slots below can shrink every one of them
+# in lockstep with def_load_config when it drops a slot.
+_MANUAL_LOAD_ARRAY_KEYS = (
+    "load_names",
+    "load_washdata_enabled",
+    "load_washdata_device",
+    "is_manual_load",
+    "manual_load_ready_sensor",
+    "manual_load_confirm_power_sensor",
+    "manual_load_program_select_sensor",
+    "manual_load_deadline_hour",
+    "load_programs",
+    "set_deferrable_max_startups",
+    "def_minimum_on_time",
+    "def_minimum_off_time",
+    "deferrable_load_max_cost",
+    "cost_forecast_per_deferrable_load",
+)
+
+
+def _def_load_config_source_marker(entry: object) -> str | None:
+    """Shared by _strip_auto_appended_loads and
+    _prune_orphaned_deferrable_load_slots: a def_load_config entry's
+    _source marker lives either at the top level (EV/boiler) or nested
+    under thermal_battery (room/heat-pump-dispatch).
+    """
+    if not isinstance(entry, dict):
+        return None
+    if "_source" in entry:
+        return entry.get("_source")
+    battery = entry.get("thermal_battery")
+    return battery.get("_source") if isinstance(battery, dict) else None
+
+
+def _prune_orphaned_deferrable_load_slots(optim_conf: dict, logger: logging.Logger) -> None:
+    """Drop def_load_config slots that are leftover corruption from a
+    pre-marker-system save-cycle bug: no name, no recognized _source tag,
+    and no configured value anywhere - not one of the three auto-appended
+    kinds (those are owned by _strip_auto_appended_loads instead) and not
+    one of the user's own named manual loads.
+
+    check_def_loads only ever pads these per-load arrays UP to
+    number_of_deferrable_loads, never truncates down, and a normal
+    browser Save never sends def_load_config at all (no UI widget for it -
+    see build_params's own passthrough above), so once an untagged orphan
+    like this exists nothing else in the pipeline ever removes it again;
+    it just sits there forever, inflating number_of_deferrable_loads and
+    showing up as an empty, unnamed tab. Called once in build_params right
+    after the def_load_config passthrough, before the three append
+    functions run, so they always compute their own append position from
+    an already-clean base.
+
+    Deliberately conservative: only drops a slot that is empty *everywhere*
+    it could show real content. Anything with a name, a marker, or any
+    configured value is left untouched.
+
+    :param optim_conf: The optimization config dict to clean in place.
+    :type optim_conf: dict
+    :param logger: The logger object
+    :type logger: logging.Logger
+    """
+    def_load_cfg = optim_conf.get("def_load_config")
+    if not isinstance(def_load_cfg, list) or not def_load_cfg:
+        return
+
+    load_names = optim_conf.get("load_names", [])
+    named_count = len(load_names) if isinstance(load_names, list) else 0
+    recognized_markers = {"room_auto", "heatpump_dispatch_auto", "ev_auto", "boiler_auto"}
+    zero_signal_keys = (
+        "nominal_power_of_deferrable_loads",
+        "is_manual_load",
+        "load_washdata_enabled",
+        "required_energy_kwh_of_each_deferrable_load",
+        "operating_hours_of_each_deferrable_load",
+    )
+
+    def _is_empty_orphan(i: int) -> bool:
+        if i < named_count:
+            return False
+        if _def_load_config_source_marker(def_load_cfg[i]) in recognized_markers:
+            return False
+        if def_load_cfg[i]:
+            return False
+        for key in zero_signal_keys:
+            values = optim_conf.get(key)
+            if isinstance(values, list) and i < len(values) and values[i]:
+                return False
+        return True
+
+    keep = [not _is_empty_orphan(i) for i in range(len(def_load_cfg))]
+    if all(keep):
+        return
+
+    logger.warning(
+        f"Pruning {keep.count(False)} orphaned/empty deferrable-load slot(s) "
+        "with no name, no source tag and no configured value - a leftover "
+        "from a previous save, safe to drop."
+    )
+    optim_conf["def_load_config"] = [e for e, k in zip(def_load_cfg, keep) if k]
+    for key in _AUTO_LOAD_ARRAY_KEYS + _MANUAL_LOAD_ARRAY_KEYS:
+        values = optim_conf.get(key)
+        if isinstance(values, list) and len(values) == len(keep):
+            optim_conf[key] = [v for v, k in zip(values, keep) if k]
+    optim_conf["number_of_deferrable_loads"] = sum(keep)
+
+
+def _strip_auto_appended_loads(optim_conf: dict, source_markers: set[str]) -> None:
+    """Idempotency guard for _append_ev_deferrable_loads/
+    _append_room_thermal_loads/_append_boiler_thermal_battery_loads: on a
+    fresh config.json these markers aren't present yet (no-op) - but
+    build_params can run more than once against an ALREADY-derived config
+    (the config page's GET /get-config -> edit -> POST /set-config round
+    trip, see web_server.py's parameter_get/parameter_set), and without
+    this guard every such round trip silently re-appends another copy of
+    each EV charger/room/boiler on top of the last, growing config.json's
+    deferrable-load arrays without bound. Called at the very top of each
+    of the three functions above, before their own set_use_*/number_of_*
+    gate check, so toggling a feature OFF also cleans up its previously-
+    appended entries rather than leaving them orphaned forever.
+
+    :param optim_conf: The optimization config dict to clean in place.
+    :type optim_conf: dict
+    :param source_markers: def_load_config _source values to strip (e.g.
+        {"ev_auto"}, or {"room_auto", "heatpump_dispatch_auto"} together
+        since _append_room_thermal_loads derives both).
+    :type source_markers: set[str]
+    """
+    def_load_cfg = optim_conf.get("def_load_config", []) or []
+    if not def_load_cfg:
+        return
+
+    keep = [
+        _def_load_config_source_marker(entry) not in source_markers for entry in def_load_cfg
+    ]
+    if all(keep):
+        return
+
+    optim_conf["def_load_config"] = [e for e, k in zip(def_load_cfg, keep) if k]
+    for key in _AUTO_LOAD_ARRAY_KEYS:
+        values = optim_conf.get(key)
+        if isinstance(values, list) and len(values) == len(keep):
+            optim_conf[key] = [v for v, k in zip(values, keep) if k]
+    optim_conf["number_of_deferrable_loads"] = sum(keep)
+
+
+def _parse_profile_to_float_list(raw: object) -> list[float]:
+    """Parse a profile payload into a float list (supports list/json/csv)."""
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        out = []
+        for item in raw:
+            try:
+                out.append(float(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+    if isinstance(raw, (int, float)):
+        return [float(raw)]
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = orjson.loads(text)
+            return _parse_profile_to_float_list(parsed)
+        except orjson.JSONDecodeError:
+            out = []
+            for item in text.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                try:
+                    out.append(float(item))
+                except (TypeError, ValueError):
+                    continue
+            return out
+    return []
+
+
+_SCHEDULE_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def flatten_room_schedule(
+    week_schedule: dict,
+    room_name: str,
+    start_time: pd.Timestamp,
+    step_td: pd.Timedelta,
+    horizon_steps: int,
+    default_min: float = 18.0,
+    default_max: float = 24.0,
+) -> tuple[list[float], list[float]]:
+    """Flatten a thermal_comfort.html weekly schedule into flat per-timestep
+    min/max temperature arrays aligned to the optimization horizon.
+
+    week_schedule shape: {dayName: {roomName: [{slot, temp_min, temp_max}, ...48]}}
+    (dense 48 half-hour slots per day - this is a direct lookup, not
+    interpolation; every timestep computes its own day/slot from the
+    absolute timestamp, so midnight and week-boundary crossings need no
+    special-casing). Missing/invalid entries fall back to (default_min,
+    default_max) rather than raising, so a partially-filled or absent
+    schedule never breaks optimization.
+
+    :param week_schedule: The stored weekSchedule dict (see room_thermal_schedule.json)
+    :param room_name: Room name to look up within each day's schedule
+    :param start_time: Timezone-aware timestamp for horizon step 0
+    :param step_td: Optimization timestep duration
+    :param horizon_steps: Number of timesteps to produce
+    :param default_min: Fallback minimum temperature when no schedule entry applies
+    :param default_max: Fallback maximum temperature when no schedule entry applies
+    :return: (min_temperatures, max_temperatures), each of length horizon_steps
+    """
+    min_temps: list[float] = []
+    max_temps: list[float] = []
+    for i in range(horizon_steps):
+        t = start_time + i * step_td
+        day_name = _SCHEDULE_DAYS[t.dayofweek]
+        slot = t.hour * 2 + (1 if t.minute >= 30 else 0)
+
+        entry = None
+        day_schedule = week_schedule.get(day_name) if isinstance(week_schedule, dict) else None
+        if isinstance(day_schedule, dict):
+            room_schedule = day_schedule.get(room_name)
+            if isinstance(room_schedule, list) and 0 <= slot < len(room_schedule):
+                entry = room_schedule[slot]
+
+        if isinstance(entry, dict) and "temp_min" in entry and "temp_max" in entry:
+            try:
+                min_temps.append(float(entry["temp_min"]))
+                max_temps.append(float(entry["temp_max"]))
+                continue
+            except (TypeError, ValueError):
+                pass
+        min_temps.append(default_min)
+        max_temps.append(default_max)
+    return min_temps, max_temps
+
+
+def _load_heatpump_units(optim_conf: dict, logger: logging.Logger) -> list[dict]:
+    """Load the heatpump_unit_* arrays (Heat Pump Units section) into a
+    list of per-unit dicts, one per physical heat pump - control_mode,
+    weather-curve slope/intercept and supply-temperature bounds are
+    properties of the COMPRESSOR itself, shared by every room it heats,
+    not something that varies per room (see heatpump_room_unit's own
+    docstring). Always returns at least 1 unit (config_defaults.json's own
+    heatpump_number_of_units default), matching today's single-heat-pump
+    behavior for a config that has never touched this section.
+    """
+    num_units = max(1, int(optim_conf.get("heatpump_number_of_units", 1) or 1))
+    # Migration: a config saved before this section existed has no
+    # heatpump_unit_nominal_power at all, but may still carry the old
+    # global heatpump_nominal_power value in its raw config.json (routed
+    # here read-only via associations.csv, never rendered in the UI) -
+    # seed unit 0's own default from it rather than silently resetting an
+    # already-configured value back to a generic 3000W. Only applies while
+    # heatpump_unit_nominal_power is entirely absent (a genuinely
+    # unmigrated config) - once the user has saved the new section even
+    # once, its own value always wins.
+    legacy_nominal_power = optim_conf.get("heatpump_nominal_power")
+    default_nominal_power = (
+        float(legacy_nominal_power)
+        if "heatpump_unit_nominal_power" not in optim_conf and legacy_nominal_power is not None
+        else 3000.0
+    )
+    names = check_def_loads(num_units, optim_conf, "", "heatpump_unit_name", logger)
+    nominal_power = check_def_loads(
+        num_units, optim_conf, default_nominal_power, "heatpump_unit_nominal_power", logger
+    )
+    control_mode = check_def_loads(
+        num_units, optim_conf, "fixed", "heatpump_unit_control_mode", logger
+    )
+    curve_slope = check_def_loads(num_units, optim_conf, -1.0, "heatpump_unit_curve_slope", logger)
+    curve_intercept = check_def_loads(
+        num_units, optim_conf, 40.0, "heatpump_unit_curve_intercept", logger
+    )
+    supply_temp_min = check_def_loads(
+        num_units, optim_conf, 20.0, "heatpump_unit_supply_temp_min", logger
+    )
+    supply_temp_max = check_def_loads(
+        num_units, optim_conf, 70.0, "heatpump_unit_supply_temp_max", logger
+    )
+    units = []
+    for i in range(num_units):
+        unit_name = str(names[i]).strip() if i < len(names) and names[i] else ""
+        units.append(
+            {
+                "name": unit_name or f"heatpump_{i + 1}",
+                "nominal_power": float(nominal_power[i]),
+                "control_mode": str(control_mode[i]).strip().lower(),
+                "curve_slope": float(curve_slope[i]),
+                "curve_intercept": float(curve_intercept[i]),
+                "supply_temp_min": float(supply_temp_min[i]),
+                "supply_temp_max": float(supply_temp_max[i]),
+            }
+        )
+    return units
+
+
+def _resolve_room_heatpump_unit(
+    units: list[dict], room_unit_index: int, room_name: str, logger: logging.Logger
+) -> dict:
+    """Resolve a room's own heatpump_room_unit index into one of
+    _load_heatpump_units's unit dicts. Falls back to unit 0 (with a
+    warning) for a stale/out-of-range index (e.g. a unit was removed after
+    a room was already pointed at it) rather than crashing the whole
+    config build over one room's bad reference."""
+    if 0 <= room_unit_index < len(units):
+        return units[room_unit_index]
+    logger.warning(
+        "Room %s: heatpump_room_unit=%d is out of range (only %d heat pump "
+        "unit(s) configured) - falling back to unit 0.",
+        room_name,
+        room_unit_index,
+        len(units),
+    )
+    return units[0]
+
+
+def _is_legionella_due(
+    last_run_iso: str | None,
+    interval_days: int,
+) -> bool:
+    """Return true if a legionella cycle is due based on last execution timestamp."""
+    if interval_days <= 0:
+        return False
+    if not last_run_iso:
+        return True
+    try:
+        last_run = pd.to_datetime(last_run_iso, utc=True)
+        if pd.isna(last_run):
+            return True
+    except Exception:
+        return True
+    now = pd.Timestamp.now(tz=UTC)
+    return (now - last_run) >= pd.Timedelta(days=interval_days)
+
+
+async def _append_boiler_thermal_battery_loads(
+    params: dict, logger: logging.Logger, emhass_conf: dict
+) -> None:
+    """Map boiler configuration into def_load_config thermal_battery entries."""
+    optim_conf = params.get("optim_conf", {})
+    _strip_auto_appended_loads(optim_conf, {"boiler_auto"})
+    if not optim_conf.get("set_use_boiler", False):
+        return
+
+    num_boilers = int(optim_conf.get("number_of_boilers", 1) or 1)
+    if num_boilers <= 0:
+        return
+
+    # Ensure required lists exist for extension
+    base_default_lists = {
+        "nominal_power_of_deferrable_loads": 0.0,
+        "minimum_power_of_deferrable_loads": 0.0,
+        "operating_hours_of_each_deferrable_load": 0,
+        "start_timesteps_of_each_deferrable_load": 0,
+        "end_timesteps_of_each_deferrable_load": 0,
+        "set_deferrable_startup_penalty": 0.0,
+        "set_deferrable_load_single_constant": False,
+        "treat_deferrable_load_as_semi_cont": False,
+        "load_type": "fixed_power_non_splittable",
+        "load_dispatch_mode": "hours",
+        "required_energy_kwh_of_each_deferrable_load": 0.0,
+        "load_phase": "",
+        # Upstream-only array (see _append_room_thermal_loads's identical note) -
+        # still needs padding to num_def_loads or an auto-appended boiler crashes
+        # _add_deferrable_load_constraints's has_max_cost = max_cost[k] > 0 with
+        # an IndexError.
+        "deferrable_load_max_cost": 0.0,
+    }
+    num_def_loads = int(optim_conf.get("number_of_deferrable_loads", 0) or 0)
+    for key, default in base_default_lists.items():
+        optim_conf[key] = check_def_loads(num_def_loads, optim_conf, default, key, logger)
+
+    # Boiler vectorized parameters
+    boiler_types = check_def_loads(num_boilers, optim_conf, "resistive", "boiler_type", logger)
+    boiler_names = check_def_loads(num_boilers, optim_conf, "boiler_1", "boiler_names", logger)
+    boiler_phase = check_def_loads(num_boilers, optim_conf, "", "boiler_phase", logger)
+    boiler_power = check_def_loads(
+        num_boilers, optim_conf, 2000.0, "boiler_nominal_power", logger
+    )
+    boiler_volume_l = check_def_loads(num_boilers, optim_conf, 180.0, "boiler_volume_l", logger)
+    boiler_supply_temp = check_def_loads(
+        num_boilers, optim_conf, 55.0, "boiler_supply_temperature", logger
+    )
+    boiler_start_temp = check_def_loads(
+        num_boilers, optim_conf, 50.0, "boiler_start_temperature", logger
+    )
+    boiler_target_temp = check_def_loads(
+        num_boilers, optim_conf, 52.0, "boiler_target_temperature", logger
+    )
+    boiler_min_temp = check_def_loads(num_boilers, optim_conf, 45.0, "boiler_min_temperature", logger)
+    boiler_max_temp = check_def_loads(num_boilers, optim_conf, 60.0, "boiler_max_temperature", logger)
+    boiler_dhw_profile = check_def_loads(
+        num_boilers, optim_conf, "", "boiler_dhw_draw_kwh_forecast", logger
+    )
+    boiler_loss = check_def_loads(num_boilers, optim_conf, 0.02, "boiler_loss_factor", logger)
+
+    # Legionella controls
+    legio_interval = check_def_loads(
+        num_boilers, optim_conf, 7, "boiler_legionella_interval_days", logger
+    )
+    legio_target = check_def_loads(
+        num_boilers, optim_conf, 60.0, "boiler_legionella_target_temp", logger
+    )
+    legio_hold_h = check_def_loads(
+        num_boilers, optim_conf, 0.5, "boiler_legionella_hold_hours", logger
+    )
+    legio_last = check_def_loads(
+        num_boilers, optim_conf, "", "boiler_legionella_last_run_iso", logger
+    )
+    # Overlay backend-persisted completion timestamps (written after a solved
+    # plan satisfies the legionella hold, see _maybe_record_legionella_completion
+    # in command_line.py) on top of the config-supplied default, without ever
+    # rewriting config.json. A persisted value only overrides when non-empty.
+    runtime_state = await load_json_blob(
+        emhass_conf, "boiler_runtime_state.json", logger, default={}
+    )
+    persisted_last_run = runtime_state.get("boiler_legionella_last_run_iso", [])
+    for i in range(min(num_boilers, len(persisted_last_run))):
+        if persisted_last_run[i]:
+            legio_last[i] = persisted_last_run[i]
+    optim_conf["boiler_legionella_last_run_iso"] = legio_last
+    legio_force_res = check_def_loads(
+        num_boilers, optim_conf, True, "boiler_legionella_force_resistive", logger
+    )
+
+    # HP sharing and phase-3 options
+    coupled_hp_idx = check_def_loads(
+        num_boilers, optim_conf, -1, "boiler_coupled_heatpump_load_index", logger
+    )
+    shared_hp_power = check_def_loads(
+        num_boilers, optim_conf, 0.0, "boiler_hp_shared_max_power", logger
+    )
+    uncertainty_margin = check_def_loads(
+        num_boilers, optim_conf, 0.0, "boiler_uncertainty_margin_kwh", logger
+    )
+
+    # Forecast horizon for static list defaults
+    step_td = params.get("retrieve_hass_conf", {}).get("optimization_time_step", pd.to_timedelta(30, "min"))
+    if isinstance(step_td, (int, float)):
+        step_td = pd.to_timedelta(step_td, "minutes")
+    delta = optim_conf.get("delta_forecast_daily", pd.to_timedelta(1, "days"))
+    if isinstance(delta, (int, float)):
+        delta = pd.to_timedelta(delta, "days")
+    try:
+        horizon_steps = max(1, int(delta / step_td))
+    except Exception:
+        horizon_steps = 48
+
+    def_load_cfg = optim_conf.get("def_load_config", []) or []
+    # Pad to the pre-existing load count so appended boiler entries land at the
+    # correct index; otherwise they'd shift onto whatever load index happens to
+    # equal len(def_load_cfg), silently mismatching physical loads to configs.
+    while len(def_load_cfg) < num_def_loads:
+        def_load_cfg.append({})
+
+    for i in range(num_boilers):
+        btype = str(boiler_types[i]).strip().lower()
+        if btype not in {"resistive", "hpboiler", "hp_tank_zone"}:
+            btype = "resistive"
+
+        due_legio = _is_legionella_due(str(legio_last[i]).strip(), int(legio_interval[i] or 0))
+        force_resistive = bool(legio_force_res[i])
+        effective_type = "resistive" if (due_legio and force_resistive) else btype
+
+        min_temp = float(boiler_min_temp[i])
+        max_temp = float(boiler_max_temp[i])
+        target_temp = float(boiler_target_temp[i])
+
+        if due_legio:
+            target_temp = max(target_temp, float(legio_target[i]))
+            max_temp = max(max_temp, float(legio_target[i]))
+
+        # Phase-3 uncertainty hedge: shift minimum target upward by equivalent thermal margin.
+        margin_kwh = float(uncertainty_margin[i] or 0.0)
+        if margin_kwh > 0 and boiler_volume_l[i]:
+            temp_margin = margin_kwh * 3600.0 / (4.186 * float(boiler_volume_l[i]))
+            min_temp = min(max_temp, min_temp + max(0.0, temp_margin))
+
+        draw_profile = _parse_profile_to_float_list(boiler_dhw_profile[i])
+        if len(draw_profile) < horizon_steps:
+            draw_profile = draw_profile + [0.0] * (horizon_steps - len(draw_profile))
+        else:
+            draw_profile = draw_profile[:horizon_steps]
+
+        # resolve_thermal_battery_cop only takes the flat constant-efficiency
+        # branch when "efficiency" is present in hc - "carnot_efficiency"
+        # always selects the heat-pump Carnot-lift formula instead, which for
+        # a resistive element (no real heat-pump lift) computed a COP well
+        # above 1.0 at typical supply/outdoor temperatures. Resistive heating
+        # is physically COP=1.0 flat, so it needs "efficiency", not
+        # "carnot_efficiency".
+        cop_key = "carnot_efficiency" if effective_type in {"hpboiler", "hp_tank_zone"} else "efficiency"
+        cop_eff = 0.42 if effective_type in {"hpboiler", "hp_tank_zone"} else 1.0
+
+        thermal_cfg = {
+            "name": str(boiler_names[i]),
+            "boiler_type": effective_type,
+            "supply_temperature": float(boiler_supply_temp[i]),
+            "volume": max(0.05, float(boiler_volume_l[i]) / 1000.0),
+            "start_temperature": float(boiler_start_temp[i]),
+            "min_temperatures": [min_temp] * horizon_steps,
+            "max_temperatures": [max_temp] * horizon_steps,
+            "indoor_target_temperature": target_temp,
+            "custom_heating_demand_profile": draw_profile,
+            "base_loss": float(boiler_loss[i]),
+            cop_key: cop_eff,
+            "legionella_due": due_legio,
+            "legionella_target_temperature": float(legio_target[i]),
+            "legionella_hold_hours": float(legio_hold_h[i]),
+            "coupled_heatpump_load_index": int(coupled_hp_idx[i]),
+            "hp_shared_max_power": float(shared_hp_power[i]),
+            "_source": "boiler_auto",
+        }
+
+        def_load_cfg.append({"thermal_battery": thermal_cfg})
+
+        # custom_predicted_temperature_id/custom_heating_demand_id are built
+        # early in build_params for the *original* deferrable loads only
+        # (before this function runs), so boiler-appended loads need their
+        # own entries added here or _publish_thermal_loads silently skips
+        # them (list-length bound check never matches their higher index).
+        passed_data = params.setdefault("passed_data", {})
+        passed_data.setdefault("custom_predicted_temperature_id", []).append(
+            {
+                "entity_id": f"sensor.temp_predicted{num_def_loads}",
+                "device_class": "temperature",
+                "unit_of_measurement": "°C",
+                "friendly_name": f"Predicted temperature {num_def_loads}",
+            }
+        )
+        passed_data.setdefault("custom_heating_demand_id", []).append(
+            {
+                "entity_id": f"sensor.heating_demand{num_def_loads}",
+                "device_class": "energy",
+                "unit_of_measurement": "kWh",
+                "friendly_name": f"Heating demand {num_def_loads}",
+            }
+        )
+
+        # Append matching generic deferrable vectors
+        nominal_w = max(0.0, float(boiler_power[i]))
+        optim_conf["nominal_power_of_deferrable_loads"].append(nominal_w)
+        optim_conf["minimum_power_of_deferrable_loads"].append(0.0)
+        optim_conf["operating_hours_of_each_deferrable_load"].append(0)
+        optim_conf["start_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["end_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["set_deferrable_startup_penalty"].append(0.0)
+        optim_conf["set_deferrable_load_single_constant"].append(False)
+        optim_conf["treat_deferrable_load_as_semi_cont"].append(False)
+        optim_conf["load_type"].append("fixed_power_non_splittable")
+        optim_conf["load_dispatch_mode"].append("hours")
+        optim_conf["required_energy_kwh_of_each_deferrable_load"].append(0.0)
+        optim_conf["load_phase"].append(str(boiler_phase[i]).strip())
+        optim_conf["deferrable_load_max_cost"].append(0.0)
+        num_def_loads += 1
+
+        # If legionella should be forced resistive, lock COP to 1 in this cycle.
+        if due_legio and force_resistive and btype != "resistive":
+            logger.info(
+                "Boiler %s: legionella due -> forcing resistive cycle for this optimization run",
+                boiler_names[i],
+            )
+
+    optim_conf["def_load_config"] = def_load_cfg
+    optim_conf["number_of_deferrable_loads"] = num_def_loads
+
+
+async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhass_conf: dict) -> None:
+    """Map configured rooms and the whole-house heat pump dispatch unit into
+    def_load_config thermal_battery entries, following the same pattern as
+    _append_boiler_thermal_battery_loads. Only appends a room/dispatch load
+    for entities the user has actually configured (heatpump_room_names /
+    heatpump_dispatch_control_entity) - a room with no real controllable
+    hardware yet simply isn't appended.
+
+    Records params["passed_data"]["room_load_indices"] (room name -> deferrable
+    load index) and params["passed_data"]["heatpump_dispatch_load_index"] so
+    later stages (schedule flattening, sensor readback, publishing) know which
+    deferrable load index corresponds to which real-world control point.
+    """
+    optim_conf = params.get("optim_conf", {})
+    _strip_auto_appended_loads(optim_conf, {"room_auto", "heatpump_dispatch_auto"})
+    if not optim_conf.get("set_use_heatpump", False):
+        return
+    if optim_conf.get("heatpump_config_mode", "room_list") == "graph_topology":
+        # Heating is configured as a heat_topology graph instead - the room
+        # list is deliberately inert in this mode (see treat_runtimeparams's
+        # heat_topology gating), so there is nothing to append here.
+        return
+
+    num_def_loads = int(optim_conf.get("number_of_deferrable_loads", 0) or 0)
+
+    # Ensure required generic deferrable-load vectors exist and are padded to
+    # the current load count before appending, same defensive pattern as
+    # _append_boiler_thermal_battery_loads (guards against this function being
+    # called without the boiler pass having already normalized these lists).
+    base_default_lists = {
+        "nominal_power_of_deferrable_loads": 0.0,
+        "minimum_power_of_deferrable_loads": 0.0,
+        "operating_hours_of_each_deferrable_load": 0,
+        "start_timesteps_of_each_deferrable_load": 0,
+        "end_timesteps_of_each_deferrable_load": 0,
+        "set_deferrable_startup_penalty": 0.0,
+        "set_deferrable_load_single_constant": False,
+        "treat_deferrable_load_as_semi_cont": False,
+        "load_type": "fixed_power_non_splittable",
+        "load_dispatch_mode": "hours",
+        "required_energy_kwh_of_each_deferrable_load": 0.0,
+        "load_phase": "",
+        # Upstream-only array (the fork's _add_deferrable_load_constraints never
+        # indexes it the same way) - still needs padding to num_def_loads or an
+        # auto-appended room crashes _add_deferrable_load_constraints's
+        # has_max_cost = max_cost[k] > 0 with an IndexError.
+        "deferrable_load_max_cost": 0.0,
+    }
+    for key, default in base_default_lists.items():
+        optim_conf[key] = check_def_loads(num_def_loads, optim_conf, default, key, logger)
+
+    # Forecast horizon for static list defaults (same computation as boiler).
+    step_td = params.get("retrieve_hass_conf", {}).get(
+        "optimization_time_step", pd.to_timedelta(30, "min")
+    )
+    if isinstance(step_td, (int, float)):
+        step_td = pd.to_timedelta(step_td, "minutes")
+    delta = optim_conf.get("delta_forecast_daily", pd.to_timedelta(1, "days"))
+    if isinstance(delta, (int, float)):
+        delta = pd.to_timedelta(delta, "days")
+    try:
+        horizon_steps = max(1, int(delta / step_td))
+    except Exception:
+        horizon_steps = 48
+
+    def_load_cfg = optim_conf.get("def_load_config", []) or []
+    while len(def_load_cfg) < num_def_loads:
+        def_load_cfg.append({})
+
+    def _append_generic_vectors(nominal_power: float, semi_cont: bool, phase: str = "") -> None:
+        optim_conf["nominal_power_of_deferrable_loads"].append(max(0.0, nominal_power))
+        optim_conf["minimum_power_of_deferrable_loads"].append(0.0)
+        optim_conf["operating_hours_of_each_deferrable_load"].append(0)
+        optim_conf["start_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["end_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["set_deferrable_startup_penalty"].append(0.0)
+        optim_conf["set_deferrable_load_single_constant"].append(False)
+        optim_conf["treat_deferrable_load_as_semi_cont"].append(semi_cont)
+        optim_conf["load_type"].append("fixed_power_non_splittable")
+        optim_conf["load_dispatch_mode"].append("hours")
+        optim_conf["required_energy_kwh_of_each_deferrable_load"].append(0.0)
+        optim_conf["load_phase"].append(str(phase or "").strip())
+        optim_conf["deferrable_load_max_cost"].append(0.0)
+
+    room_load_indices: dict[str, int] = {}
+
+    # --- Per-room loads (only rooms with a real name configured) ---
+    num_rooms = int(optim_conf.get("heatpump_number_of_rooms", 0) or 0)
+    # Defensive self-heal: heatpump_room_names is NOT itself the source of
+    # truth for how many rooms exist (heatpump_number_of_rooms is, see the
+    # padding calls below) - so a room appended only to heatpump_room_names
+    # (e.g. a future API-driven "add a room" flow, or a hand-edited config)
+    # without also bumping heatpump_number_of_rooms would otherwise be
+    # silently dropped from dispatch entirely by the `if num_rooms > 0`
+    # gate/every check_def_loads(num_rooms, ...) padding call below, with
+    # no error or warning. Auto-bump (in-memory only, this build_params
+    # call) rather than silently truncate.
+    configured_room_names = [n for n in (optim_conf.get("heatpump_room_names", []) or []) if str(n).strip()]
+    if len(configured_room_names) > num_rooms:
+        logger.warning(
+            "heatpump_room_names has %d configured room(s) but heatpump_number_of_rooms is "
+            "only %d - auto-bumping to %d so every configured room is actually dispatched "
+            "(in-memory only this run; update heatpump_number_of_rooms directly to persist it).",
+            len(configured_room_names),
+            num_rooms,
+            len(configured_room_names),
+        )
+        num_rooms = len(configured_room_names)
+        optim_conf["heatpump_number_of_rooms"] = num_rooms
+    if num_rooms > 0:
+        # These four are live HA sensor entity ids, so - like
+        # heatpump_room_temp_sensors - they live in retrieve_hass_conf, not
+        # optim_conf. Padding them here (self-healing on every build_params
+        # call, not just a static config_defaults.json default) matters
+        # because buildParamElement() on the config UI renders zero <input>
+        # elements for a genuinely empty array: any of these left shorter
+        # than num_rooms - not just missing entirely - silently hides that
+        # room's field from the page instead of just leaving it blank.
+        retrieve_hass_conf = params.get("retrieve_hass_conf", {})
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_temp_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_valve_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_blind_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_window_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_door_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_door_sensors_2", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_opening_sensors", logger)
+
+        room_names = check_def_loads(num_rooms, optim_conf, "", "heatpump_room_names", logger)
+        # Every room appended below - and the whole-house dispatch load
+        # further down, if heatpump_dispatch_control_entity is configured -
+        # unconditionally joins the SAME shared heatpump_group_member group
+        # (there is no sub-grouping today). weather_curve mode's exact-MILP
+        # supply-temperature dispatch (see optimization.py) only applies
+        # cleanly to a single-member group - peeking at both counts here,
+        # before any room's thermal_cfg is built, lets each room's own
+        # supply_temp_is_decision_variable marker be set correctly the
+        # first time, rather than needing a second patch-up pass once the
+        # dispatch block (which runs after this loop) is also known.
+        _valid_room_count = sum(1 for n in room_names if str(n).strip())
+        _dispatch_entity_configured = bool(
+            str(optim_conf.get("heatpump_dispatch_control_entity", "") or "").strip()
+        )
+        heat_source_group_member_count = _valid_room_count + (
+            1 if _dispatch_entity_configured else 0
+        )
+        room_phase = check_def_loads(num_rooms, optim_conf, "", "heatpump_room_phase", logger)
+        check_def_loads(num_rooms, optim_conf, "modulating", "heatpump_room_valve_mode", logger)
+        room_min = check_def_loads(num_rooms, optim_conf, 18.0, "heatpump_room_min_temperature", logger)
+        room_max = check_def_loads(num_rooms, optim_conf, 24.0, "heatpump_room_max_temperature", logger)
+        room_target = check_def_loads(
+            num_rooms, optim_conf, 21.0, "heatpump_room_target_temperature", logger
+        )
+        room_power = check_def_loads(num_rooms, optim_conf, 1500.0, "heatpump_room_nominal_power", logger)
+        room_supply_temp = check_def_loads(
+            num_rooms, optim_conf, 35.0, "heatpump_room_supply_temperature", logger
+        )
+        # Which physical heat pump unit serves each room - control_mode/
+        # weather-curve/supply-temp-bounds are properties of the UNIT (one
+        # compressor, one set of physical limits), not of any one room it
+        # happens to heat, so they're resolved from _load_heatpump_units
+        # below rather than read as a per-room array here.
+        room_unit = check_def_loads(num_rooms, optim_conf, 0, "heatpump_room_unit", logger)
+        heatpump_units = _load_heatpump_units(optim_conf, logger)
+        # plant_conf["heatpump_nominal_power"] used to be the single,
+        # hand-configured global field every aggregate-duty/dispatch-gating
+        # call site (optimization.py::_build_aggregate_heatpump_duty_expr
+        # and friends, command_line.py's own duty derivations,
+        # compute_aggregate_heatpump_duty) reads as "the whole house's heat
+        # pump capacity" - now that nominal power is configured per unit
+        # (Heat Pump Units), those call sites keep working unchanged by
+        # reading the SAME key, populated here as the sum across every
+        # configured unit. The one place that genuinely needs a SINGLE
+        # unit's own value rather than the total - the shared-power-group
+        # cap - reads each room's own resolved
+        # thermal_cfg["heatpump_unit_nominal_power"] instead (see below),
+        # not this aggregate.
+        params.setdefault("plant_conf", {})["heatpump_nominal_power"] = sum(
+            u["nominal_power"] for u in heatpump_units
+        )
+        room_volume = check_def_loads(num_rooms, optim_conf, 15.0, "heatpump_room_volume", logger)
+        room_shared_group = check_def_loads(num_rooms, optim_conf, 0, "heatpump_room_shared_group", logger)
+        room_coupled_neighbors_raw = check_def_loads(
+            num_rooms, optim_conf, "", "heatpump_room_coupled_neighbors", logger
+        )
+        room_coupling_conductance_raw = check_def_loads(
+            num_rooms, optim_conf, "", "heatpump_room_coupling_conductance", logger
+        )
+        # heatpump_dispatch_model: single global choice of which fitted
+        # advanced model (if any) drives dispatch for EVERY configured room -
+        # "arx_model"/"rc_model" (mutually exclusive by construction of a
+        # single select) or "none" (fall back to heatpump_model_family for
+        # every room, today's default behavior).
+        dispatch_model = str(optim_conf.get("heatpump_dispatch_model", "none") or "none").lower()
+        use_self_learning = dispatch_model == "arx_model"
+        use_rc_model = dispatch_model == "rc_model"
+
+        # heatpump_model_family: "physics" swaps the flat thermal-loss-only
+        # model (custom_heating_demand_profile forced to zero) for a real
+        # per-room envelope/RC demand model, reusing the same
+        # calculate_heating_demand_physics/resolve_thermal_battery_cop
+        # machinery heat_topology's building_demand consumers already use
+        # (optimization.py). Any other value (including "machine_learning"/
+        # "deep_learning", not yet wired to live dispatch) keeps today's
+        # existing thermal-loss-only behavior unchanged.
+        family = str(optim_conf.get("heatpump_model_family", "simple") or "simple").lower()
+        use_physics = family == "physics"
+        if use_physics:
+            room_u_value = check_def_loads(num_rooms, optim_conf, 0.5, "heatpump_room_u_value", logger)
+            room_envelope_area = check_def_loads(
+                num_rooms, optim_conf, 40.0, "heatpump_room_envelope_area", logger
+            )
+            room_ventilation_rate = check_def_loads(
+                num_rooms, optim_conf, 0.5, "heatpump_room_ventilation_rate", logger
+            )
+            room_window_area = check_def_loads(
+                num_rooms, optim_conf, 0.0, "heatpump_room_window_area", logger
+            )
+            room_shgc = check_def_loads(num_rooms, optim_conf, 0.6, "heatpump_room_shgc", logger)
+            room_internal_gains_factor = check_def_loads(
+                num_rooms, optim_conf, 0.0, "heatpump_room_internal_gains_factor", logger
+            )
+            room_thermal_inertia = check_def_loads(
+                num_rooms, optim_conf, 2.0, "heatpump_room_thermal_inertia_time_constant", logger
+            )
+            room_carnot_efficiency = check_def_loads(
+                num_rooms, optim_conf, 0.4, "heatpump_room_carnot_efficiency", logger
+            )
+            room_blind_type = check_def_loads(
+                num_rooms, optim_conf, "none", "heatpump_room_blind_type", logger
+            )
+
+        # Optional per-room weekly comfort-schedule overlay. Safe no-op (falls
+        # back to the static min/max above) if no schedule has been saved yet
+        # via the /room-schedule endpoint / thermal_comfort.html.
+        schedule_blob = await load_json_blob(
+            emhass_conf, "room_thermal_schedule.json", logger, default={}
+        )
+        week_schedule = schedule_blob.get("weekSchedule") if isinstance(schedule_blob, dict) else None
+        try:
+            schedule_start_time = pd.Timestamp.now(
+                tz=params.get("retrieve_hass_conf", {}).get("time_zone", UTC)
+            )
+        except Exception:
+            schedule_start_time = pd.Timestamp.now(tz=UTC)
+
+        # heatpump_room_coupled_neighbors is entered room-relative (0-based
+        # within the Rooms tab, matching what the UI actually shows the
+        # user) but optimization.py keys predicted_temps by absolute
+        # def_load_cfg/p_deferrable index - translate here, once, using the
+        # same base offset room_load_indices below will use.
+        room_index_base = num_def_loads
+
+        # Learned inter-room thermal coupling (opt-in, see
+        # arx_model_coupling_source's own description). Only
+        # loaded - and only ever overrides a pair - when the user has
+        # explicitly opted in; the default "informational" never touches
+        # this file, matching how HybridHeatPumpLR/refit_hybrid_heatpump_model
+        # never influence dispatch either. A non-positive learned value is
+        # treated the same as a non-positive manual one: skipped, not
+        # applied (see the per-pair loop below).
+        learned_coupling: dict[tuple[str, str], float] = {}
+        if optim_conf.get("arx_model_coupling_source", "informational") == "auto_dispatch":
+            coupling_blob = await load_json_blob(
+                emhass_conf, "arx_model_coupling.json", logger, default={}
+            )
+            pairs = coupling_blob.get("pairs", []) if isinstance(coupling_blob, dict) else []
+            for pair in pairs:
+                try:
+                    room_a = str(pair["room_a"]).strip()
+                    room_b = str(pair["room_b"]).strip()
+                    learned_g = float(pair["conductance_kw_per_k"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if room_a and room_b and learned_g > 0:
+                    learned_coupling[tuple(sorted((room_a, room_b)))] = learned_g
+
+        # Same opt-in pattern, for the RC physics model's OWN fitted
+        # coupling (see command_line.py's _build_rc_model_coupling_blob) -
+        # a separate, independent flag/file from ArxModel's above, since
+        # a house might refit either or both model families. If BOTH are
+        # enabled for the same pair, RC wins (checked after ARX in the
+        # per-pair loop below) - RC's coupling coefficient is the
+        # physically-native match for this exact dispatch equation (the
+        # same simple first-order g*(T_i-T_j) form), whereas ArxModel's
+        # is a converted linear-regression coefficient.
+        rc_learned_coupling: dict[tuple[str, str], float] = {}
+        if optim_conf.get("rc_model_coupling_source", "informational") == "auto_dispatch":
+            rc_coupling_blob = await load_json_blob(
+                emhass_conf, "rc_model_coupling.json", logger, default={}
+            )
+            rc_pairs = rc_coupling_blob.get("pairs", []) if isinstance(rc_coupling_blob, dict) else []
+            for pair in rc_pairs:
+                try:
+                    room_a = str(pair["room_a"]).strip()
+                    room_b = str(pair["room_b"]).strip()
+                    learned_g = float(pair["conductance_kw_per_k"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if room_a and room_b and learned_g > 0:
+                    rc_learned_coupling[tuple(sorted((room_a, room_b)))] = learned_g
+
+        # ARX-model dispatch coefficients (opt-in globally via
+        # heatpump_dispatch_model=arx_model, applied to every room). Same
+        # "small derived JSON blob, gated, never crashes on absence" pattern
+        # as learned_coupling above - only loaded when ARX dispatch is
+        # selected, so the shipped "none" default pays zero cost here.
+        dispatch_coeffs: dict = {}
+        house_elec_coeffs: dict | None = None
+        if use_self_learning:
+            dispatch_blob = await load_json_blob(
+                emhass_conf, "arx_model_room_dispatch_coefficients.json", logger, default={}
+            )
+            dispatch_coeffs = dispatch_blob.get("rooms", {}) if isinstance(dispatch_blob, dict) else {}
+            # Whole-house electric-draw regression (theta_elec_) - only
+            # relevant to a room using weather_curve's exact-MILP dispatch
+            # (below), which needs it to price the real predicted
+            # electricity draw for whatever supply temperature it picks,
+            # instead of treating p_deferrable[k] as a free decision
+            # variable (see optimization.py's own docstring for why).
+            house_elec_coeffs = (
+                dispatch_blob.get("house_elec") if isinstance(dispatch_blob, dict) else None
+            )
+            if not isinstance(house_elec_coeffs, dict) or not house_elec_coeffs.get("theta"):
+                house_elec_coeffs = None
+
+        # RC-physics dispatch coefficients (opt-in globally via
+        # heatpump_dispatch_model=rc_model, applied to every room) - same
+        # "small derived JSON blob, gated, never crashes on absence" pattern
+        # as dispatch_coeffs above. rc_model_params.json is per-room
+        # (mirroring the ARX model's own "rooms" shape - see
+        # refit_rc_model/tune_rc_model in command_line.py) - each room looks
+        # up its OWN entry below, not a single shared dict.
+        rc_physics_rooms: dict = {}
+        if use_rc_model:
+            rc_blob = await load_json_blob(
+                emhass_conf, "rc_model_params.json", logger, default=None
+            )
+            if isinstance(rc_blob, dict) and isinstance(rc_blob.get("rooms"), dict):
+                rc_physics_rooms = rc_blob["rooms"]
+        room_name_to_index = {
+            str(n).strip(): room_index_base + i
+            for i, n in enumerate(room_names)
+            if str(n).strip()
+        }
+
+        for i in range(num_rooms):
+            name = str(room_names[i]).strip()
+            if not name:
+                continue
+            target_temp = float(room_target[i])
+            room_min_temps = [float(room_min[i])] * horizon_steps
+            room_max_temps = [float(room_max[i])] * horizon_steps
+            if week_schedule:
+                try:
+                    room_min_temps, room_max_temps = flatten_room_schedule(
+                        week_schedule,
+                        name,
+                        schedule_start_time,
+                        step_td,
+                        horizon_steps,
+                        default_min=float(room_min[i]),
+                        default_max=float(room_max[i]),
+                    )
+                except Exception as e:
+                    logger.warning("Failed to apply comfort schedule for room %s: %s", name, e)
+            neighbor_indices_relative = [
+                int(v) for v in _parse_profile_to_float_list(room_coupled_neighbors_raw[i])
+            ]
+            conductance_raw = _parse_profile_to_float_list(room_coupling_conductance_raw[i])
+            if conductance_raw and len(conductance_raw) != len(neighbor_indices_relative):
+                logger.warning(
+                    "Room %s: coupled_neighbors has %d entries but "
+                    "coupling_conductance has %d - padding the shorter list "
+                    "with 0.0 rather than guessing the missing pairing.",
+                    name,
+                    len(neighbor_indices_relative),
+                    len(conductance_raw),
+                )
+            # coupled_neighbors (the declared topology - which rooms are
+            # physically adjacent) is authoritative; coupling_conductance is
+            # only an optional manual fallback VALUE for an already-declared
+            # pair. A missing/empty/short conductance list must not drop the
+            # pair entirely - that would make arx_model_coupling_source/
+            # rc_model_coupling_source=auto_dispatch unusable without first
+            # hand-typing a placeholder manual number for every declared
+            # pair, defeating the point of "auto". Pad (never truncate) so
+            # every declared pair still reaches the override check below,
+            # which may supply a real value even when conductance_raw has
+            # none.
+            conductance_raw = conductance_raw + [0.0] * (
+                len(neighbor_indices_relative) - len(conductance_raw)
+            )
+            coupled_neighbors = []
+            coupling_conductance = []
+            for rel_idx, conductance in zip(
+                neighbor_indices_relative,
+                conductance_raw[: len(neighbor_indices_relative)],
+                strict=True,
+            ):
+                if rel_idx < 0 or rel_idx >= num_rooms or rel_idx == i:
+                    logger.warning(
+                        "Room %s: coupled_neighbors entry %d is out of range "
+                        "or self-referencing (num_rooms=%d) - skipped.",
+                        name,
+                        rel_idx,
+                        num_rooms,
+                    )
+                    continue
+                neighbor_name = str(room_names[rel_idx]).strip()
+                pair_key = tuple(sorted((name, neighbor_name))) if neighbor_name else None
+                if pair_key is not None and pair_key in learned_coupling:
+                    learned_g = learned_coupling[pair_key]
+                    logger.debug(
+                        "Room %s <-> %s: using ARX-model learned coupling "
+                        "%.4f kW/K (manual value %.4f kW/K overridden - "
+                        "arx_model_coupling_source=auto_dispatch).",
+                        name,
+                        neighbor_name,
+                        learned_g,
+                        conductance,
+                    )
+                    conductance = learned_g
+                if pair_key is not None and pair_key in rc_learned_coupling:
+                    learned_g = rc_learned_coupling[pair_key]
+                    logger.debug(
+                        "Room %s <-> %s: using RC-model learned coupling "
+                        "%.4f kW/K (previous value %.4f kW/K overridden - "
+                        "rc_model_coupling_source=auto_dispatch).",
+                        name,
+                        neighbor_name,
+                        learned_g,
+                        conductance,
+                    )
+                    conductance = learned_g
+                # No manual value AND no learned value yet for this declared
+                # pair - nothing to apply this round (not a warning-worthy
+                # anomaly, just "not learned/set yet").
+                if conductance <= 0:
+                    continue
+                coupled_neighbors.append(room_index_base + rel_idx)
+                coupling_conductance.append(conductance)
+            thermal_cfg = {
+                "name": name,
+                "supply_temperature": float(room_supply_temp[i]),
+                "volume": max(0.05, float(room_volume[i])),
+                "start_temperature": target_temp,
+                "min_temperatures": room_min_temps,
+                "max_temperatures": room_max_temps,
+                "indoor_target_temperature": target_temp,
+                "shared_power_group": int(room_shared_group[i]),
+                "coupled_neighbors": coupled_neighbors,
+                "coupling_conductance_kw_per_k": coupling_conductance,
+                "_source": "room_auto",
+            }
+            # weather_curve mode: a real, per-timestep supply-temperature
+            # curve (reused by resolve_thermal_battery_cop's existing
+            # heating_curve support, utils.py, regardless of self-learning
+            # status - a more realistic COP estimate than the flat
+            # "supply_temperature" constant above, for free). Only a room
+            # that ALSO gets ARX dispatch (heatpump_dispatch_model=arx_model), in a heat-source group
+            # with exactly one member, gets the further step of treating
+            # supply temperature as a genuine MILP decision variable (see
+            # optimization.py) - anything else falls back to today's
+            # two-pass dispatch, with a visible reason surfaced in this
+            # room's own refit/tune/forecast result (not just a debug log)
+            # so switching this mode on never silently gives less than the
+            # user thinks they're getting.
+            room_unit_index = int(room_unit[i]) if i < len(room_unit) else 0
+            unit = _resolve_room_heatpump_unit(heatpump_units, room_unit_index, name, logger)
+            supply_temp_mode = unit["control_mode"]
+            if supply_temp_mode == "weather_curve":
+                thermal_cfg["heating_curve"] = {
+                    "slope": unit["curve_slope"],
+                    "offset": unit["curve_intercept"],
+                    "min_supply": unit["supply_temp_min"],
+                    "max_supply": unit["supply_temp_max"],
+                }
+            # Every room (and the dispatch load below) counts toward the
+            # shared heat pump's aggregate duty signal, regardless of
+            # whether this specific room is self-learning-flagged -
+            # optimization.py::_build_aggregate_heatpump_duty_expr sums
+            # this marker to reconstruct room_load_indices without
+            # needing to see passed_data.
+            thermal_cfg["heatpump_group_member"] = True
+            # This room's resolved unit's own nominal power - read by
+            # optimization.py::_add_shared_heatpump_group_constraints to
+            # cap a shared_power_group against the ACTUAL unit those rooms
+            # share, instead of a single house-wide value (see
+            # heatpump_room_unit's own docstring for why control_mode/
+            # nominal_power are unit properties, not per-room ones).
+            thermal_cfg["heatpump_unit_nominal_power"] = unit["nominal_power"]
+            thermal_cfg["heatpump_unit_name"] = unit["name"]
+            if use_self_learning:
+                fitted = dispatch_coeffs.get(name)
+                if fitted is None:
+                    logger.warning(
+                        "Room %s: heatpump_dispatch_model is set to arx_model but no fitted "
+                        "ARX-model dispatch coefficients exist yet for this room "
+                        "(run the arx-model-refit action first) - falling back to "
+                        "the physics/simple model until the next successful refit.",
+                        name,
+                    )
+                else:
+                    neighbor_indices: dict[str, int] = {}
+                    kept_features: list = []
+                    kept_theta: list = []
+                    for fname, coef in zip(
+                        fitted.get("feature_names", []), fitted.get("theta", []), strict=True
+                    ):
+                        if fname.startswith("neighbor_diff::"):
+                            neighbor_name = fname.removeprefix("neighbor_diff::")
+                            neighbor_idx = room_name_to_index.get(neighbor_name)
+                            if neighbor_idx is None:
+                                logger.warning(
+                                    "Room %s: fitted ARX model references "
+                                    "neighbor '%s' which is no longer configured - that term is "
+                                    "dropped from live dispatch (fidelity will improve after the "
+                                    "next refit).",
+                                    name,
+                                    neighbor_name,
+                                )
+                                continue
+                            neighbor_indices[neighbor_name] = neighbor_idx
+                        kept_features.append(fname)
+                        kept_theta.append(coef)
+                    thermal_cfg["self_learning_dispatch"] = {
+                        "feature_names": kept_features,
+                        "theta": kept_theta,
+                        "neighbor_indices": neighbor_indices,
+                    }
+                    # weather_curve's exact-MILP dispatch (optimization.py)
+                    # needs BOTH this room's own fitted temperature equation
+                    # (just built above) AND the whole-house electric-draw
+                    # regression (house_elec_coeffs, loaded once above) to
+                    # price real predicted electricity for whatever supply
+                    # temperature it picks - and only applies to a
+                    # single-member heat-source group (see Scope in the
+                    # design plan). Checked here, not earlier, so every
+                    # failure reason (no fit yet vs. no house_elec yet vs.
+                    # multi-member group) can be distinguished in the
+                    # visible fallback note instead of a generic one.
+                    if supply_temp_mode == "weather_curve":
+                        if heat_source_group_member_count != 1:
+                            thermal_cfg["dispatch_mode_fallback_reason"] = (
+                                f"two-pass (fallback - {heat_source_group_member_count} "
+                                "shared heat-source group members, weather-curve MILP "
+                                "needs exactly 1)"
+                            )
+                        elif house_elec_coeffs is None:
+                            thermal_cfg["dispatch_mode_fallback_reason"] = (
+                                "two-pass (fallback - no whole-house electric-draw "
+                                "coefficients yet, run arx-model-refit again)"
+                            )
+                        else:
+                            thermal_cfg["supply_temp_is_decision_variable"] = True
+                            thermal_cfg["self_learning_dispatch_elec"] = {
+                                "feature_names": list(house_elec_coeffs.get("feature_names", [])),
+                                "theta": [float(c) for c in house_elec_coeffs.get("theta", [])],
+                            }
+            elif use_rc_model:
+                room_rc_entry = rc_physics_rooms.get(name)
+                room_rc_params = (
+                    room_rc_entry.get("params") if isinstance(room_rc_entry, dict) else None
+                )
+                if room_rc_params is None:
+                    logger.warning(
+                        "Room %s: heatpump_dispatch_model is set to rc_model but no fitted "
+                        "RC-physics model exists yet for this room (run rc-model-refit "
+                        "or rc-model-tune first) - falling back to the physics/simple "
+                        "model until the next successful refit.",
+                        name,
+                    )
+                else:
+                    thermal_cfg["rc_physics_dispatch"] = {"params": dict(room_rc_params)}
+            if (
+                supply_temp_mode == "weather_curve"
+                and use_self_learning
+                and "dispatch_mode_fallback_reason" not in thermal_cfg
+                and not thermal_cfg.get("supply_temp_is_decision_variable")
+            ):
+                thermal_cfg["dispatch_mode_fallback_reason"] = (
+                    "two-pass (fallback - weather_curve requires "
+                    "heatpump_dispatch_model=arx_model with a fitted model for this room)"
+                )
+            if use_physics:
+                # All 4 required keys set together: _add_thermal_battery_constraints
+                # only takes the physics branch when every one of them is
+                # present, so a partial set would silently fall through to
+                # the degree-day branch and then KeyError on
+                # hc["specific_heating_demand"].
+                thermal_cfg.update(
+                    {
+                        "u_value": float(room_u_value[i]),
+                        "envelope_area": float(room_envelope_area[i]),
+                        "ventilation_rate": float(room_ventilation_rate[i]),
+                        "heated_volume": max(0.05, float(room_volume[i])),
+                        "window_area": float(room_window_area[i]),
+                        "shgc": float(room_shgc[i]),
+                        "internal_gains_factor": float(room_internal_gains_factor[i]),
+                        "thermal_inertia_time_constant": float(room_thermal_inertia[i]),
+                        "carnot_efficiency": float(room_carnot_efficiency[i]),
+                        # Static config only - live blind *position* is resolved
+                        # per-solve instead, via command_line.py::_build_room_blind_positions
+                        # (mirrors the existing supply_temperature-static vs.
+                        # def_init_temp-live split for start temperature).
+                        "blind_type": str(room_blind_type[i]).strip().lower() or "none",
+                    }
+                )
+            else:
+                thermal_cfg["custom_heating_demand_profile"] = [0.0] * horizon_steps
+            def_load_cfg.append({"thermal_battery": thermal_cfg})
+            _append_generic_vectors(float(room_power[i]), semi_cont=False, phase=room_phase[i])
+
+            slug_name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_") or f"room_{i + 1}"
+            passed_data = params.setdefault("passed_data", {})
+            passed_data.setdefault("custom_predicted_temperature_id", []).append(
+                {
+                    "entity_id": f"sensor.temp_predicted{num_def_loads}",
+                    "device_class": "temperature",
+                    "unit_of_measurement": "°C",
+                    "friendly_name": f"Predicted temperature {num_def_loads}",
+                }
+            )
+            passed_data.setdefault("custom_room_target_temp_id", []).append(
+                {
+                    "entity_id": f"sensor.room_target_temp_{slug_name}",
+                    "device_class": "temperature",
+                    "unit_of_measurement": "°C",
+                    "friendly_name": f"{name} Target Temperature",
+                }
+            )
+            # Always appended, one entry per room (same convention as
+            # custom_room_target_temp_id above, so list position stays
+            # aligned with room_load_indices's own enumeration order for
+            # command_line.py::_publish_room_supply_temp_target) - only
+            # actually PUBLISHED for a room whose solved results carry a
+            # supply_temp_target_heater{k} column, i.e. one actually using
+            # weather_curve's exact-MILP dispatch (see optimization.py::
+            # _add_self_learning_dispatch_milp_constraints). An additional,
+            # optional signal alongside custom_room_target_temp_id, letting
+            # the user choose which one to wire into their own automation
+            # instead of (or alongside) the indoor-temperature target.
+            passed_data.setdefault("custom_room_supply_temp_target_id", []).append(
+                {
+                    "entity_id": f"sensor.room_supply_temp_target_{slug_name}",
+                    "device_class": "temperature",
+                    "unit_of_measurement": "°C",
+                    "friendly_name": f"{name} Supply Temperature Target",
+                }
+            )
+
+            room_load_indices[name] = num_def_loads
+            num_def_loads += 1
+
+    # --- Whole-house heat pump dispatch load (only if a real control entity
+    # is configured - otherwise there's nothing for an automation to drive) ---
+    dispatch_entity = str(optim_conf.get("heatpump_dispatch_control_entity", "") or "").strip()
+    dispatch_load_index = None
+    if dispatch_entity:
+        target_temp = float(optim_conf.get("heatpump_dispatch_target_temperature", 20.0))
+        thermal_cfg = {
+            "name": "heatpump_dispatch",
+            "supply_temperature": float(optim_conf.get("heatpump_dispatch_supply_temperature", 35.0)),
+            "volume": max(0.05, float(optim_conf.get("heatpump_dispatch_volume", 20.0))),
+            "start_temperature": target_temp,
+            "min_temperatures": [float(optim_conf.get("heatpump_dispatch_min_temperature", 18.0))]
+            * horizon_steps,
+            "max_temperatures": [float(optim_conf.get("heatpump_dispatch_max_temperature", 22.0))]
+            * horizon_steps,
+            "indoor_target_temperature": target_temp,
+            "custom_heating_demand_profile": [0.0] * horizon_steps,
+            "_source": "heatpump_dispatch_auto",
+            "heatpump_group_member": True,
+        }
+        def_load_cfg.append({"thermal_battery": thermal_cfg})
+        _append_generic_vectors(
+            float(optim_conf.get("heatpump_dispatch_nominal_power", 3000.0)), semi_cont=True
+        )
+
+        passed_data = params.setdefault("passed_data", {})
+        passed_data.setdefault("custom_predicted_temperature_id", []).append(
+            {
+                "entity_id": f"sensor.temp_predicted{num_def_loads}",
+                "device_class": "temperature",
+                "unit_of_measurement": "°C",
+                "friendly_name": f"Predicted temperature {num_def_loads}",
+            }
+        )
+        passed_data["custom_heatpump_dispatch_target_id"] = {
+            "entity_id": "sensor.heatpump_dispatch_target",
+            "device_class": "",
+            "unit_of_measurement": "",
+            "friendly_name": "Heat Pump Dispatch Target",
+        }
+
+        dispatch_load_index = num_def_loads
+        num_def_loads += 1
+
+    if not room_load_indices and dispatch_load_index is None:
+        return
+
+    optim_conf["def_load_config"] = def_load_cfg
+    optim_conf["number_of_deferrable_loads"] = num_def_loads
+    params.setdefault("passed_data", {})
+    params["passed_data"]["room_load_indices"] = room_load_indices
+    if dispatch_load_index is not None:
+        params["passed_data"]["heatpump_dispatch_load_index"] = dispatch_load_index
+
+
+def _parse_program_power_sequence(raw_programs: object) -> list[float] | None:
+    """Parse a deferrable program payload into a numeric power sequence."""
+
+    def _to_numeric_list(values: list[object]) -> list[float] | None:
+        out: list[float] = []
+        for value in values:
+            try:
+                val = float(value)
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(val) and val >= 0:
+                out.append(val)
+        return out or None
+
+    if raw_programs is None:
+        return None
+
+    if isinstance(raw_programs, (int, float)):
+        val = float(raw_programs)
+        if np.isfinite(val) and val >= 0:
+            return [val]
+        return None
+
+    if isinstance(raw_programs, str):
+        text = raw_programs.strip()
+        if not text:
+            return None
+        try:
+            parsed = orjson.loads(text)
+            return _parse_program_power_sequence(parsed)
+        except orjson.JSONDecodeError:
+            return _to_numeric_list([item.strip() for item in text.split(",") if item.strip()])
+
+    if isinstance(raw_programs, dict):
+        if raw_programs.get("power_pattern") is not None:
+            return _parse_program_power_sequence(raw_programs.get("power_pattern"))
+        for key in ["programs", "load_programs", "sequence"]:
+            if raw_programs.get(key) is not None:
+                return _parse_program_power_sequence(raw_programs.get(key))
+        return None
+
+    if isinstance(raw_programs, list):
+        if len(raw_programs) == 0:
+            return None
+        if isinstance(raw_programs[0], dict):
+            for program in raw_programs:
+                sequence = _parse_program_power_sequence(program)
+                if sequence:
+                    return sequence
+            return None
+        return _to_numeric_list(raw_programs)
+
+    return None
+
+
+def _normalize_deferrable_load_categories(params: dict, logger: logging.Logger) -> None:
+    """Normalize mixed deferrable load categories into optimizer-ready fields."""
+    optim_conf = params.get("optim_conf", {})
+    num_def_loads = optim_conf.get("number_of_deferrable_loads")
+    if not isinstance(num_def_loads, int) or num_def_loads <= 0:
+        return
+
+    optim_conf["load_type"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        "fixed_power_non_splittable",
+        "load_type",
+        logger,
+    )
+    optim_conf["load_programs"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        "[]",
+        "load_programs",
+        logger,
+    )
+    optim_conf["load_dispatch_mode"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        "hours",
+        "load_dispatch_mode",
+        logger,
+    )
+    optim_conf["required_energy_kwh_of_each_deferrable_load"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        0.0,
+        "required_energy_kwh_of_each_deferrable_load",
+        logger,
+    )
+    # The loop below writes these three by index (nominal_power_of_each_deferrable_load[k] =,
+    # operating_hours_of_each_deferrable_load[k] =, treat_deferrable_load_as_semi_cont[k] =),
+    # so - unlike a read, which silently "works" on a bare scalar (str[k] just indexes a
+    # character) - they must be real lists first, or a saved config with one of these as a
+    # legacy bare scalar (tolerated elsewhere, e.g. test_an_unchanged_resave_of_a_saved_text_
+    # flag_is_taken) crashes here with "'str' object does not support item assignment".
+    optim_conf["nominal_power_of_deferrable_loads"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        0.0,
+        "nominal_power_of_deferrable_loads",
+        logger,
+    )
+    optim_conf["operating_hours_of_each_deferrable_load"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        0,
+        "operating_hours_of_each_deferrable_load",
+        logger,
+    )
+    optim_conf["treat_deferrable_load_as_semi_cont"] = check_def_loads(
+        num_def_loads,
+        optim_conf,
+        False,
+        "treat_deferrable_load_as_semi_cont",
+        logger,
+    )
+
+    valid_modes = {"hours", "program", "energy_kwh"}
+
+    # check_def_loads (above) pads a short LIST, but never coerces a bare
+    # legacy scalar (e.g. treat_deferrable_load_as_semi_cont saved as the bare
+    # string "true" - tolerated elsewhere since a read silently "works" on it,
+    # str[k] just indexes a character) into a list. Writing into one with a
+    # plain `optim_conf[key][k] = value` would crash with "'str' object does
+    # not support item assignment" and, if "fixed" by force-converting it to a
+    # list, would also defeat the point of that tolerance (the value stops
+    # being the bare scalar the save round-trip is supposed to preserve
+    # unchanged). This helper silently no-ops instead on a non-list target.
+    def _set_idx(key: str, k: int, value) -> None:
+        target = optim_conf.get(key)
+        if isinstance(target, list) and k < len(target):
+            target[k] = value
+
+    for k in range(num_def_loads):
+        load_type = optim_conf["load_type"][k]
+        dispatch_mode = str(optim_conf["load_dispatch_mode"][k]).strip().lower()
+        if dispatch_mode not in valid_modes:
+            dispatch_mode = "program" if load_type == "program_based" else "hours"
+            _set_idx("load_dispatch_mode", k, dispatch_mode)
+
+        if load_type == "program_based":
+            sequence = _parse_program_power_sequence(optim_conf["load_programs"][k])
+            if sequence:
+                _set_idx("nominal_power_of_deferrable_loads", k, sequence)
+                _set_idx("operating_hours_of_each_deferrable_load", k, len(sequence))
+                _set_idx("treat_deferrable_load_as_semi_cont", k, True)
+                # Program-based loads are sequence-constrained, so dispatch mode must be "program".
+                _set_idx("load_dispatch_mode", k, "program")
+            else:
+                logger.warning(
+                    "load_programs[%d] is empty/invalid for program_based load, "
+                    "falling back to nominal_power_of_deferrable_loads",
+                    k,
+                )
+                if optim_conf["load_dispatch_mode"][k] == "program":
+                    _set_idx("load_dispatch_mode", k, "hours")
+        elif load_type in ["fixed_power_splittable", "variable_power_variable_time"]:
+            _set_idx("treat_deferrable_load_as_semi_cont", k, False)
+        else:
+            _set_idx("treat_deferrable_load_as_semi_cont", k, True)
+
+        try:
+            _set_idx(
+                "required_energy_kwh_of_each_deferrable_load",
+                k,
+                float(optim_conf["required_energy_kwh_of_each_deferrable_load"][k]),
+            )
+        except (TypeError, ValueError):
+            _set_idx("required_energy_kwh_of_each_deferrable_load", k, 0.0)
+
+
+def _resample_power_profile(
+    power_profile: list[float],
+    source_interval_min: float,
+    target_step_min: float,
+) -> list[float]:
+    """Resample a stepped power profile (e.g. a WashData learned cycle) from
+    its native time resolution to a different one. Pure function, no I/O.
+
+    Each power_profile[i] is treated as the constant average power over the
+    half-open interval [i*source_interval_min, (i+1)*source_interval_min)
+    (matching WashData's own power_profile_interval_min semantics: "each
+    element is an N-minute average"). The step function is forward-filled to
+    a fine common resolution and then mean-aggregated into
+    target_step_min-wide bins - one code path correctly covers downsampling
+    (e.g. 15min->30min), upsampling (e.g. 15min->5min) and equal resolution.
+
+    :param power_profile: Watt values, one per source_interval_min block.
+    :type power_profile: list[float]
+    :param source_interval_min: Minutes each power_profile element spans.
+    :type source_interval_min: float
+    :param target_step_min: Minutes each returned element should span
+        (normally retrieve_hass_conf["optimization_time_step"] in minutes).
+    :type target_step_min: float
+    :return: Resampled Watt values. Empty/degenerate input is returned
+        unchanged rather than raising.
+    :rtype: list[float]
+    """
+    if not power_profile:
+        return []
+    values = [float(v) for v in power_profile]
+    if source_interval_min <= 0 or target_step_min <= 0 or len(values) == 1:
+        return values
+    if abs(source_interval_min - target_step_min) < 1e-9:
+        return values
+
+    start = pd.Timestamp("2000-01-01")
+    source_freq = pd.Timedelta(minutes=source_interval_min)
+    idx = pd.date_range(start=start, periods=len(values), freq=source_freq)
+    series = pd.Series(values, index=idx)
+
+    fine_freq_min = min(1.0, source_interval_min, target_step_min)
+    fine_freq = pd.Timedelta(minutes=fine_freq_min)
+    end = idx[-1] + source_freq  # exclusive end of the last source block
+    fine_index = pd.date_range(start=start, end=end - fine_freq, freq=fine_freq)
+    fine_series = series.reindex(fine_index, method="ffill")
+
+    resampled = fine_series.resample(pd.Timedelta(minutes=target_step_min)).mean().dropna()
+    return [float(v) for v in resampled.to_numpy()]
+
+
+async def _append_ev_deferrable_loads(params: dict, logger: logging.Logger) -> None:
+    """Map configured EV chargers into plain semi-continuous deferrable loads.
+
+    Unlike boilers/rooms, EV charging has no thermal model - it's a bare
+    power dispatch problem bounded by the charger's real min/max power per
+    phase mode. Registers params["passed_data"]["ev_load_indices"] (charger
+    name -> deferrable load index) plus custom_ev_charge_mode_target_id /
+    custom_ev_phase_target_id entity definitions consumed by the publish
+    stage (see _translate_ev_power_to_mode / _publish_ev_targets in
+    command_line.py).
+    """
+    optim_conf = params.get("optim_conf", {})
+    _strip_auto_appended_loads(optim_conf, {"ev_auto"})
+    if not optim_conf.get("set_use_ev_charger", False):
+        return
+
+    num_chargers = int(optim_conf.get("number_of_ev_chargers", 0) or 0)
+    if num_chargers <= 0:
+        return
+
+    num_def_loads = int(optim_conf.get("number_of_deferrable_loads", 0) or 0)
+    base_default_lists = {
+        "nominal_power_of_deferrable_loads": 0.0,
+        "minimum_power_of_deferrable_loads": 0.0,
+        "operating_hours_of_each_deferrable_load": 0,
+        "start_timesteps_of_each_deferrable_load": 0,
+        "end_timesteps_of_each_deferrable_load": 0,
+        "set_deferrable_startup_penalty": 0.0,
+        "set_deferrable_load_single_constant": False,
+        "treat_deferrable_load_as_semi_cont": False,
+        "load_type": "fixed_power_non_splittable",
+        "load_dispatch_mode": "hours",
+        "required_energy_kwh_of_each_deferrable_load": 0.0,
+        "load_phase": "",
+        # Upstream-only array (see _append_room_thermal_loads's identical note) -
+        # still needs padding to num_def_loads or an auto-appended EV charger
+        # crashes _add_deferrable_load_constraints's
+        # has_max_cost = max_cost[k] > 0 with an IndexError.
+        "deferrable_load_max_cost": 0.0,
+    }
+    for key, default in base_default_lists.items():
+        optim_conf[key] = check_def_loads(num_def_loads, optim_conf, default, key, logger)
+
+    def_load_cfg = optim_conf.get("def_load_config", []) or []
+    while len(def_load_cfg) < num_def_loads:
+        def_load_cfg.append({})
+
+    ev_names = check_def_loads(num_chargers, optim_conf, "", "ev_charger_names", logger)
+    ev_min_1p = check_def_loads(
+        num_chargers, optim_conf, 1380.0, "ev_charge_power_min_1_phase", logger
+    )
+    ev_max_3p = check_def_loads(
+        num_chargers, optim_conf, 11000.0, "ev_charge_power_max_3_phase", logger
+    )
+    ev_phase = check_def_loads(num_chargers, optim_conf, "", "ev_charger_phase", logger)
+
+    ev_load_indices: dict[str, int] = {}
+    for i in range(num_chargers):
+        name = str(ev_names[i]).strip()
+        if not name:
+            continue
+
+        def_load_cfg.append({"_source": "ev_auto", "name": name})
+        optim_conf["nominal_power_of_deferrable_loads"].append(max(0.0, float(ev_max_3p[i])))
+        optim_conf["minimum_power_of_deferrable_loads"].append(max(0.0, float(ev_min_1p[i])))
+        optim_conf["operating_hours_of_each_deferrable_load"].append(0)
+        optim_conf["start_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["end_timesteps_of_each_deferrable_load"].append(0)
+        optim_conf["set_deferrable_startup_penalty"].append(0.0)
+        optim_conf["set_deferrable_load_single_constant"].append(False)
+        optim_conf["treat_deferrable_load_as_semi_cont"].append(True)
+        optim_conf["load_type"].append("fixed_power_non_splittable")
+        optim_conf["load_dispatch_mode"].append("hours")
+        optim_conf["required_energy_kwh_of_each_deferrable_load"].append(0.0)
+        optim_conf["load_phase"].append(str(ev_phase[i]).strip())
+        optim_conf["deferrable_load_max_cost"].append(0.0)
+
+        slug_name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_") or f"ev_{i + 1}"
+        passed_data = params.setdefault("passed_data", {})
+        passed_data.setdefault("custom_ev_charge_mode_target_id", []).append(
+            {
+                "entity_id": f"sensor.ev_charge_mode_target_{slug_name}",
+                "device_class": "",
+                "unit_of_measurement": "",
+                "friendly_name": f"{name} Charge Mode Target",
+            }
+        )
+        passed_data.setdefault("custom_ev_phase_target_id", []).append(
+            {
+                "entity_id": f"sensor.ev_phase_target_{slug_name}",
+                "device_class": "",
+                "unit_of_measurement": "",
+                "friendly_name": f"{name} Phase Target",
+            }
+        )
+
+        ev_load_indices[name] = num_def_loads
+        num_def_loads += 1
+
+    if not ev_load_indices:
+        return
+
+    optim_conf["def_load_config"] = def_load_cfg
+    optim_conf["number_of_deferrable_loads"] = num_def_loads
+    params.setdefault("passed_data", {})
+    params["passed_data"]["ev_load_indices"] = ev_load_indices
+
+
+async def _resolve_manual_committed_loads(params: dict, logger: logging.Logger) -> None:
+    """Wire up manually-started appliances (washing machine, dishwasher - no
+    smart-plug control, only a physical delay-start timer) onto their own
+    existing deferrable load slot, flagged per-load via
+    optim_conf["is_manual_load"] instead of living in a separate config
+    section. The load keeps using its own load_names/nominal_power_of_deferrable_loads/
+    operating_hours_of_each_deferrable_load - nothing is duplicated or
+    appended here.
+
+    Purely structural: this only forces the single-contiguous-block behaviour
+    a pinned manual commitment needs (set_deferrable_load_single_constant,
+    treat_deferrable_load_as_semi_cont). Whether a load actually needs to run
+    this cycle - and, once a start time has been committed to and shown to
+    the user, keeping that exact window pinned across re-optimizations -
+    depends on live sensor data (the ready input_boolean) and persisted state
+    (data/manual_load_commitments.json), neither of which is available yet
+    at this build-time stage. That live handling is done once per solve in
+    command_line._apply_manual_load_runtime_overrides, right before the
+    optimization runs.
+
+    Records params["passed_data"]["manual_load_indices"] (name -> dict with
+    the deferrable load index plus the per-load config the runtime-override
+    step and the publish step both need) so those later stages don't have to
+    re-derive it from raw config.
+    """
+    optim_conf = params.get("optim_conf", {})
+    if not optim_conf.get("manual_load_enabled", False):
+        return
+
+    is_manual = optim_conf.get("is_manual_load", []) or []
+    num_loads = len(is_manual)
+    if num_loads <= 0 or not any(is_manual):
+        return
+
+    load_names = optim_conf.get("load_names", []) or []
+    nominal_power = optim_conf.get("nominal_power_of_deferrable_loads", []) or []
+    operating_hours = optim_conf.get("operating_hours_of_each_deferrable_load", []) or []
+    manual_deadline = optim_conf.get("manual_load_deadline_hour", []) or []
+    single_constant = optim_conf.setdefault("set_deferrable_load_single_constant", [])
+    semi_cont = optim_conf.setdefault("treat_deferrable_load_as_semi_cont", [])
+
+    # These three are live HA sensor entity ids, so they're mapped to
+    # retrieve_hass_conf (not optim_conf) in associations.csv, matching
+    # heatpump_room_temp_sensors. Sized to the same per-deferrable-load
+    # indexing as is_manual_load.
+    retrieve_hass_conf = params.get("retrieve_hass_conf", {})
+    manual_ready_sensor = check_def_loads(
+        num_loads, retrieve_hass_conf, "", "manual_load_ready_sensor", logger
+    )
+    manual_confirm_sensor = check_def_loads(
+        num_loads, retrieve_hass_conf, "", "manual_load_confirm_power_sensor", logger
+    )
+    # Padded here (not used by this function's own output) purely so it's
+    # normalized to the same per-load indexing before _resolve_load_profiles
+    # reads it - only meaningful for manual loads, since only a human can
+    # know in advance which program they're about to run.
+    check_def_loads(num_loads, retrieve_hass_conf, "", "manual_load_program_select_sensor", logger)
+
+    manual_load_indices: dict[str, dict] = {}
+    for k in range(num_loads):
+        if not is_manual[k]:
+            continue
+
+        name = str(load_names[k]).strip() if k < len(load_names) else ""
+        if not name:
+            name = f"appliance_{k + 1}"
+
+        # nominal_power_of_deferrable_loads[k] may already be a resolved
+        # sequence (program_based load_type, or a WashData profile resolved
+        # later this same cycle - see command_line._resolve_load_profiles)
+        # rather than a flat scalar; manual_load_indices["nominal_power"] is only
+        # ever used as a rough confirm-power-sensor threshold downstream, so
+        # a sequence's peak is a safe stand-in for its (non-existent) single
+        # nominal value.
+        raw_power = nominal_power[k] if k < len(nominal_power) else 0.0
+        power_w = max(0.0, float(max(raw_power))) if isinstance(raw_power, list) else max(
+            0.0, float(raw_power)
+        )
+        duration_h = max(0.0, float(operating_hours[k])) if k < len(operating_hours) else 0.0
+
+        # A pinned manual commitment needs a single contiguous on/off block,
+        # regardless of whatever this load was otherwise configured as.
+        if k < len(single_constant):
+            single_constant[k] = True
+        if k < len(semi_cont):
+            semi_cont[k] = True
+
+        slug_name = re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_") or f"manual_load_{k + 1}"
+        passed_data = params.setdefault("passed_data", {})
+        passed_data.setdefault("custom_manual_load_action_id", []).append(
+            {
+                "entity_id": f"sensor.manual_load_action_{slug_name}",
+                "device_class": "",
+                "unit_of_measurement": "",
+                "friendly_name": f"{name} Action",
+            }
+        )
+
+        manual_load_indices[name] = {
+            "k": k,
+            "ready_sensor": str(manual_ready_sensor[k] or ""),
+            "confirm_power_sensor": str(manual_confirm_sensor[k] or ""),
+            "nominal_power": power_w,
+            "duration_hours": duration_h,
+            "deadline_hour": str(manual_deadline[k] or "") if k < len(manual_deadline) else "",
+        }
+
+    if not manual_load_indices:
+        return
+
+    params.setdefault("passed_data", {})
+    params["passed_data"]["manual_load_indices"] = manual_load_indices
+
+
+def validate_num_phases(plant_conf: dict, logger: logging.Logger) -> int:
+    """
+    Read and validate plant_conf["number_of_phases"].
+
+    Unlike validate_num_batteries, an out-of-range value is clamped with a
+    warning rather than raised: number_of_phases only gates an additive
+    safety constraint (see optimization.py::_add_phase_balance_constraints),
+    so a bad value should degrade to "feature off"/"feature clamped", never
+    abort the whole optimization run.
+
+    :param plant_conf: the plant configuration dict
+    :type plant_conf: dict
+    :param logger: The logger object
+    :type logger: logging.Logger
+    :return: the validated phase count, clamped to [1, 3] (missing/invalid key -> 1)
+    :rtype: int
+    """
+    raw = plant_conf.get("number_of_phases", 1)
+    try:
+        value = int(float(raw))
+    except (TypeError, ValueError):
+        logger.warning(
+            "number_of_phases=%r is not a number - defaulting to 1 (single-phase, "
+            "phase balancing disabled).",
+            raw,
+        )
+        return 1
+    if value < 1:
+        logger.warning(
+            "number_of_phases=%d is out of range - defaulting to 1 (single-phase, "
+            "phase balancing disabled).",
+            value,
+        )
+        return 1
+    if value > 3:
+        logger.warning(
+            "number_of_phases=%d is out of range - clamping to 3 (a household "
+            "connection has at most 3 phases).",
+            value,
+        )
+        return 3
+    return value
+
+
+def resolve_incremental_series(
+    series: pd.Series,
+    name: str,
+    logger: logging.Logger,
+    negative_fraction_threshold: float = 0.05,
+    rate_dt_hours: float | None = None,
+) -> pd.Series:
+    """Detect whether ``series`` is a cumulative meter reading (e.g. a
+    lifetime gas/energy totalizer - the standard Home Assistant convention
+    for a ``state_class: total_increasing`` sensor) and, if so, convert it
+    to a per-row incremental delta; otherwise return it unchanged.
+
+    Detection heuristic: genuinely already-incremental data (real
+    consumption per interval) fluctuates constantly - a heat pump/boiler
+    cycles on and off - so across a long real-world window it is essentially
+    never monotonically non-decreasing by chance. A cumulative counter, by
+    definition, can only stay flat or increase, except at rare meter resets.
+    So if only a small minority of consecutive samples actually decrease,
+    treat the series as cumulative and diff it; meter-reset dips (large
+    negative diffs) are clipped to 0 rather than treated as negative
+    consumption.
+
+    Used wherever a "consumption per interval" style column is built from a
+    raw retrieved sensor (heatpump_gas_meter_sensor being the concrete
+    case - HA gas/energy meters are almost always cumulative by convention,
+    while a refit's own fit target expects a per-interval delta), both for
+    a full training-window column and for a single live "last value" seed
+    (call with the raw series and take ``.iloc[-1]`` of the result).
+
+    :param series: Raw retrieved sensor values, already time-ordered.
+    :param name: Column/sensor name, used only for logging.
+    :param negative_fraction_threshold: Maximum fraction of negative
+        consecutive diffs still consistent with "cumulative meter with the
+        occasional reset" - above this, the series is treated as already
+        incremental and returned unchanged.
+    :param rate_dt_hours: Only relevant when the series IS detected as
+        cumulative. If given, the per-interval delta is additionally divided
+        by this timestep (hours) and scaled x1000 to turn "energy used this
+        interval" (assumed kWh, the near-universal HA convention for a
+        cumulative electricity meter) into an average power in W - for a
+        target that itself wants a rate (heatpump_power_sensor), unlike gas
+        consumption which already wants a plain per-interval delta (leave
+        None there). Verify this if a detected meter's cumulative unit isn't
+        actually kWh.
+    :return: The original series (unchanged) if not detected as cumulative,
+        otherwise a same-length delta (or, with rate_dt_hours, rate) series
+        (first value 0.0, meter resets clipped to 0.0).
+    """
+    s = series.astype(float)
+    if len(s) < 3:
+        return s
+    diffs = s.diff()
+    finite_diffs = diffs.dropna()
+    if finite_diffs.empty:
+        return s
+    negative_fraction = float((finite_diffs < -1e-9).mean())
+    if negative_fraction > negative_fraction_threshold:
+        # Fluctuates too much to be a cumulative counter - already incremental.
+        return s
+    if not (finite_diffs > 1e-9).any():
+        # Perfectly flat (or only ever equal) - a real cumulative counter
+        # still ticks up at least occasionally over a long window; a series
+        # that never once increases either is already a rate/instantaneous
+        # reading sitting at a stable value, not a stalled totalizer.
+        return s
+    logger.info(
+        "%s looks like a cumulative meter reading (only %.1f%% of consecutive "
+        "samples decrease) - converting to a per-interval delta before use.",
+        name,
+        negative_fraction * 100.0,
+    )
+    delta = diffs.clip(lower=0.0)
+    delta.iloc[0] = 0.0
+    if rate_dt_hours is not None and rate_dt_hours > 0:
+        delta = delta / rate_dt_hours * 1000.0
+        logger.info(
+            "%s: converting the per-interval kWh delta to an average power in W "
+            "(divided by dt_hours=%.3f, assuming the raw cumulative meter reports "
+            "in kWh) - verify this if your meter's cumulative unit isn't kWh.",
+            name,
+            rate_dt_hours,
+        )
+    return delta
+
+
+def check_phase_array_params(
+    count: int,
+    parameter: dict,
+    default: bool | float | str,
+    parameter_name: str,
+    logger: logging.Logger,
+) -> bool | int | float | str | list:
+    """
+    Normalise a per-phase array parameter (number_of_phases-indexed, e.g.
+    maximum_power_from_grid_per_phase) or a per-battery phase tag
+    (number_of_batteries-indexed, battery_phase) against `count`.
+
+    Same broadcast-scalar-or-exact-length-list-else-hard-error shape as
+    check_batt_params, deliberately WITHOUT check_batt_params's numeric
+    coercion (_coerce_batt_element unconditionally attempts float() on any
+    non-"null" string, which would raise on a genuine phase label like
+    "L1") - this helper also covers string-typed fields, so it passes every
+    element through unchanged instead.
+
+    count == 1 is a true no-op: a scalar stays a scalar. For count > 1: a
+    missing key or scalar value broadcasts to ``[value] * count``; a list
+    must be exactly ``count`` long (wrong length raises ValueError naming
+    the parameter and the expected length - no silent padding).
+
+    :param count: number_of_phases or number_of_batteries
+    :type count: int
+    :param parameter: parameter config dict containing parameter_name
+    :type parameter: dict
+    :param default: default value used when the key is missing
+    :type default: bool | int | float | str
+    :param parameter_name: name of parameter
+    :type parameter_name: str
+    :param logger: The logger object
+    :type logger: logging.Logger
+    :return: the normalised value: a scalar at count=1, a length-count list at count>1
+    :rtype: bool | int | float | str | list
+    """
+    current = parameter.get(parameter_name, None)
+    if current is None:
+        if count == 1:
+            return current
+        parameter[parameter_name] = [default] * count
+        return parameter[parameter_name]
+    if isinstance(current, list):
+        if len(current) != count:
+            raise ValueError(
+                f"{parameter_name} has {len(current)} entries but the expected "
+                f"count is {count}; provide a scalar (broadcast to every entry) "
+                f"or a list of exactly {count} entries"
+            )
+        parameter[parameter_name] = current[0] if count == 1 else current
+        return parameter[parameter_name]
+    # Scalar.
+    if count == 1:
+        parameter[parameter_name] = current
+        return current
+    parameter[parameter_name] = [current] * count
+    return parameter[parameter_name]
+
+
+def compute_phase_power_shares(
+    df_history: pd.DataFrame,
+    phase_sensor_entity_ids: list[str],
+    logger: logging.Logger,
+) -> list[float] | None:
+    """
+    Compute each phase's historical share of a total (load or PV) signal,
+    for the ratio-based per-phase forecast split used by
+    _add_phase_balance_constraints (see
+    command_line.py::prepare_forecast_and_weather_data).
+
+    share[p] = mean(phase_p column) / sum_p(mean(phase_p column)) over
+    whatever history df_history covers (normally historic_days_to_retrieve,
+    the same window every other "historic" computation in this codebase
+    already uses). This is a single static ratio, not an hour-of-day-
+    varying one - a deliberate simplification appropriate for a safety-
+    margin feature (avoid overloading a fuse), not a billing-accuracy one.
+
+    :param df_history: retrieved historical data, expected to contain one
+        column per configured phase sensor entity id
+    :type df_history: pd.DataFrame
+    :param phase_sensor_entity_ids: configured per-phase sensor entity ids,
+        in phase order (L1, L2, ...) - unconfigured/blank entries are
+        allowed and simply contribute a 0 share
+    :type phase_sensor_entity_ids: list[str]
+    :param logger: The logger object
+    :type logger: logging.Logger
+    :return: shares (same length as phase_sensor_entity_ids, summing to
+        ~1.0), or None if no usable sensor data is available at all
+    :rtype: list[float] | None
+    """
+    if not phase_sensor_entity_ids or df_history is None or df_history.empty:
+        return None
+    means: list[float] = []
+    for entity_id in phase_sensor_entity_ids:
+        entity_id = str(entity_id or "").strip()
+        if not entity_id or entity_id not in df_history.columns:
+            means.append(0.0)
+            continue
+        series = pd.to_numeric(df_history[entity_id], errors="coerce").dropna()
+        means.append(float(series.mean()) if len(series) else 0.0)
+    total = sum(means)
+    if total <= 1e-9:
+        logger.warning(
+            "compute_phase_power_shares: configured per-phase sensors (%s) returned "
+            "no usable (nonzero) historical data - cannot compute a phase split from "
+            "them.",
+            phase_sensor_entity_ids,
+        )
+        return None
+    return [m / total for m in means]
 
 
 REPLACE_FILE_RETRIES = 20

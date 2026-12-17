@@ -18,6 +18,7 @@ SKIP = {
     "/index",
     "/template",
     "/configuration",
+    "/thermal-comfort",
     "/static/{filename}",
     "/login",
     "/logout",
@@ -29,6 +30,8 @@ CURATED = {
     "/get-config": {"GET"},
     "/get-config/defaults": {"GET"},
     "/get-config/server-changes": {"GET"},
+    "/get-room-temperature-forecast": {"GET"},
+    "/room-schedule": {"GET", "POST"},
     "/set-config": {"POST"},
     "/set-config/confirm-server": {"POST"},
     "/get-json": {"POST"},
@@ -236,6 +239,76 @@ def build_spec(routes: set | None = None) -> dict:
                 "summary": "Default config",
                 "responses": {"200": {"description": "Default config JSON", **json_ct(config_ref)}},
             }
+        },
+        "/get-room-temperature-forecast": {
+            "get": {
+                "summary": "Per-room measured temperature history and live forecast",
+                "description": (
+                    "Each configured room's measured temperature history (back to "
+                    "yesterday, from its own heatpump_room_temp_sensors entity) followed "
+                    "by its live predicted-temperature forecast (from the "
+                    "sensor.temp_predicted{k} entity published on every optimization "
+                    "run) - one continuous list of points per room, for the Thermal "
+                    "Comfort page's Temperature Profile chart."
+                ),
+                "responses": {
+                    "200": {
+                        "description": "Points per room",
+                        **json_ct(
+                            {
+                                "type": "object",
+                                "additionalProperties": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "date": {"type": "string"},
+                                            "value": {"type": "number"},
+                                        },
+                                    },
+                                },
+                            }
+                        ),
+                    }
+                },
+            }
+        },
+        "/room-schedule": {
+            "get": {
+                "summary": "Persisted per-room weekly comfort schedule",
+                "description": "The weekly per-room temperature schedule and presets, if any have been saved.",
+                "responses": {
+                    "200": {
+                        "description": "The schedule",
+                        **json_ct(
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "weekSchedule": {"type": "object"},
+                                    "presets": {"type": "object"},
+                                },
+                            }
+                        ),
+                    }
+                },
+            },
+            "post": {
+                "summary": "Save the per-room weekly comfort schedule",
+                "requestBody": json_ct(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "weekSchedule": {"type": "object"},
+                            "presets": {"type": "object"},
+                        },
+                    }
+                ),
+                "responses": {
+                    "201": {"description": "Saved"},
+                    "400": {"description": "Invalid JSON body or schedule payload"},
+                    "500": {"description": "Save failure"},
+                },
+            },
         },
         "/set-config": {
             "post": {

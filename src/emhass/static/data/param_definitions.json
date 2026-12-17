@@ -4,7 +4,11 @@
       "friendly_name": "Cost function",
       "Description": "Define the type of cost function.",
       "input": "select",
-      "select_options": ["profit", "cost", "self-consumption"],
+      "select_options": [
+        "profit",
+        "cost",
+        "self-consumption"
+      ],
       "default_value": "profit",
       "unit": "none"
     },
@@ -24,7 +28,10 @@
       "Description": "Optional, with a coordinator backend: the house in one list. Each element has an id. 'grid' is the main meter (max_import / max_export, W). Every element but the main meter and the limits names its parent ('grid', the main meter, or a node). A node (any other id: an inverter, a panel, a breaker) has its parent, a type (hybrid_inverter, inverter, panel, breaker, meter), max_import / max_export (W) on its connection to its parent, and efficiency_import / efficiency_export. A limit (type 'limit') caps what the devices tagged with it draw together (max_import / max_export, W), wherever they are. A device (pv, battery0 or battery, deferrable0, ...) has a parent, a group (devices in one group are planned together by EMHASS's model) and limits (limit ids). A remote solver (solver: {url, token_secret, trusted_network}, from the configuration only; its token goes over plain http:// to another machine only with trusted_network: true) is another EMHASS, or any solver serving the participant API, as one participant. A device left out is planned alone by EMHASS, on the main meter. The main meter's limits and a hybrid_inverter node on it holding just the PV and the battery also set EMHASS's own keys, so the default solver plans the same meter and inverter. Example: [{\"id\": \"inverter\", \"parent\": \"grid\", \"type\": \"hybrid_inverter\", \"max_import\": 4000, \"max_export\": 4000}, {\"id\": \"garage\", \"parent\": \"grid\", \"type\": \"panel\", \"max_import\": 7400, \"max_export\": 0}, {\"id\": \"pv\", \"parent\": \"inverter\"}, {\"id\": \"battery0\", \"parent\": \"inverter\"}, {\"id\": \"deferrable0\", \"parent\": \"garage\", \"group\": \"loads\"}, {\"id\": \"deferrable1\", \"parent\": \"garage\", \"group\": \"loads\"}]",
       "input": "object",
       "schema": {
-        "type": ["array", "null"],
+        "type": [
+          "array",
+          "null"
+        ],
         "maxItems": 64,
         "items": {
           "anyOf": [
@@ -32,71 +39,231 @@
               "title": "the main meter",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id"],
-              "properties": {"id": {"const": "grid"}, "max_import": {"type": "number", "minimum": 0}, "max_export": {"type": "number", "minimum": 0}}
+              "required": [
+                "id"
+              ],
+              "properties": {
+                "id": {
+                  "const": "grid"
+                },
+                "max_import": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "max_export": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
             },
             {
               "title": "a node",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id", "parent"],
+              "required": [
+                "id",
+                "parent"
+              ],
               "properties": {
-                "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "not": {"pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|ac|solar)$"}},
-                "parent": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-                "type": {"type": "string", "enum": ["hybrid_inverter", "inverter", "panel", "breaker", "meter"]},
-                "max_import": {"type": "number", "minimum": 0},
-                "max_export": {"type": "number", "minimum": 0},
-                "efficiency_import": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1},
-                "efficiency_export": {"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 1}
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                  "not": {
+                    "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|ac|solar)$"
+                  }
+                },
+                "parent": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                },
+                "type": {
+                  "type": "string",
+                  "enum": [
+                    "hybrid_inverter",
+                    "inverter",
+                    "panel",
+                    "breaker",
+                    "meter"
+                  ]
+                },
+                "max_import": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "max_export": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "efficiency_import": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                },
+                "efficiency_export": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "exclusiveMinimum": 0,
+                  "maximum": 1
+                }
               }
             },
             {
               "title": "a limit",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id", "type"],
-              "anyOf": [{"required": ["max_import"]}, {"required": ["max_export"]}],
-              "properties": {"id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "not": {"pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"}}, "type": {"const": "limit"}, "max_import": {"type": "number", "minimum": 0}, "max_export": {"type": "number", "minimum": 0}}
+              "required": [
+                "id",
+                "type"
+              ],
+              "anyOf": [
+                {
+                  "required": [
+                    "max_import"
+                  ]
+                },
+                {
+                  "required": [
+                    "max_export"
+                  ]
+                }
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                  "not": {
+                    "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"
+                  }
+                },
+                "type": {
+                  "const": "limit"
+                },
+                "max_import": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "max_export": {
+                  "type": "number",
+                  "minimum": 0
+                }
+              }
             },
             {
               "title": "the PV",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id", "parent"],
-              "properties": {"id": {"const": "pv"}, "parent": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}
+              "required": [
+                "id",
+                "parent"
+              ],
+              "properties": {
+                "id": {
+                  "const": "pv"
+                },
+                "parent": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                }
+              }
             },
             {
               "title": "a device",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id", "parent"],
+              "required": [
+                "id",
+                "parent"
+              ],
               "properties": {
-                "id": {"type": "string", "pattern": "^(battery[0-9]?|deferrable[0-9]{1,3})$"},
-                "parent": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-                "solver": {"type": "string", "enum": ["emhass"], "default": "emhass"},
-                "group": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "not": {"const": "solar"}},
-                "limits": {"type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}
+                "id": {
+                  "type": "string",
+                  "pattern": "^(battery[0-9]?|deferrable[0-9]{1,3})$"
+                },
+                "parent": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                },
+                "solver": {
+                  "type": "string",
+                  "enum": [
+                    "emhass"
+                  ],
+                  "default": "emhass"
+                },
+                "group": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                  "not": {
+                    "const": "solar"
+                  }
+                },
+                "limits": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                  }
+                }
               }
             },
             {
               "title": "a remote solver (from the configuration only)",
               "type": "object",
               "additionalProperties": false,
-              "required": ["id", "parent", "solver"],
+              "required": [
+                "id",
+                "parent",
+                "solver"
+              ],
               "properties": {
-                "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$", "not": {"pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"}},
-                "parent": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$",
+                  "not": {
+                    "pattern": "^(pv|battery[0-9]?|deferrable[0-9]{1,3}|grid|solar)$"
+                  }
+                },
+                "parent": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                },
                 "solver": {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["url"],
+                  "required": [
+                    "url"
+                  ],
                   "properties": {
-                    "url": {"type": "string", "pattern": "^https?://", "maxLength": 256},
-                    "token_secret": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
-                    "trusted_network": {"type": "boolean", "default": false, "description": "Allow its token over plain http:// to another machine (a trusted home network); https:// is recommended."}
+                    "url": {
+                      "type": "string",
+                      "pattern": "^https?://",
+                      "maxLength": 256
+                    },
+                    "token_secret": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                    },
+                    "trusted_network": {
+                      "type": "boolean",
+                      "default": false,
+                      "description": "Allow its token over plain http:// to another machine (a trusted home network); https:// is recommended."
+                    }
                   }
                 },
-                "limits": {"type": "array", "maxItems": 16, "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}
+                "limits": {
+                  "type": "array",
+                  "maxItems": 16,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_]{0,31}$"
+                  }
+                }
               }
             }
           ]
@@ -109,11 +276,20 @@
       "Description": "Optional: serve this EMHASS's devices to a coordinator elsewhere (another EMHASS whose site names this one as a remote solver) over the participant API at /participant/v1/. Off when empty. An object: publish_prefix prefixes the sensors a committed plan is published to (so two EMHASS on one Home Assistant do not collide); key names it in the coordinator's log. Every call presents the participant_token secret.",
       "input": "object",
       "schema": {
-        "type": ["object", "null"],
+        "type": [
+          "object",
+          "null"
+        ],
         "additionalProperties": false,
         "properties": {
-          "publish_prefix": {"type": "string", "pattern": "^[a-z0-9_]{0,32}$"},
-          "key": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}
+          "publish_prefix": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{0,32}$"
+          },
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          }
         }
       },
       "default_value": null
@@ -123,6 +299,13 @@
       "Description": "This is the name of the photovoltaic power-produced sensor in Watts from Home Assistant. For example: ‘sensor.power_photovoltaics’.",
       "input": "string",
       "default_value": "sensor.power_photovoltaics",
+      "unit": "none"
+    },
+    "sensor_power_photovoltaics_phase": {
+      "friendly_name": "Sensor power photovoltaic, per phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. One PV power entity_id per phase (Watts), index-matched L1, L2, L3 - for example from a three-phase PV inverter that reports per-leg output. Optional: leave blank to have EMHASS assume PV production is split evenly across all phases (a reasonable default for a symmetric three-phase inverter).",
+      "input": "array.string",
+      "default_value": "",
       "unit": "none"
     },
     "sensor_power_photovoltaics_forecast": {
@@ -151,6 +334,13 @@
       "Description": "The name of the household power consumption sensor in Watts from Home Assistant. The deferrable loads that we will want to include in the optimization problem should be subtracted from this sensor in HASS. For example: ‘sensor.power_load_no_var_loads’",
       "input": "string",
       "default_value": "sensor.power_load_no_var_loads",
+      "unit": "none"
+    },
+    "sensor_power_load_phase": {
+      "friendly_name": "Sensor power load, per phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. One uncontrolled household load power entity_id per phase (Watts), index-matched L1, L2, L3 - for example from a DSMR/P1 smart meter's per-phase power sensors. Unlike PV, there is no safe default split for the uncontrolled load if this is left blank: a warning is logged and that phase's base load is treated as 0 in the per-phase safety cap - fuse-overload protection then only covers phase-tagged deferrable loads/batteries, not your other (uncontrolled) household consumption on that phase.",
+      "input": "array.string",
+      "default_value": "",
       "unit": "none"
     },
     "sensor_replace_zero": {
@@ -311,7 +501,12 @@
       "friendly_name": "Logging level",
       "Description": "DEBUG provides detailed diagnostic information, INFO gives general operational messages, WARNING highlights potential issues, and ERROR indicates critical problems that may disrupt functionality.",
       "input": "select",
-      "select_options": ["INFO", "DEBUG", "WARNING", "ERROR"],
+      "select_options": [
+        "INFO",
+        "DEBUG",
+        "WARNING",
+        "ERROR"
+      ],
       "default_value": "INFO",
       "unit": "none"
     }
@@ -353,7 +548,11 @@
       "friendly_name": "Timestamp rounding method",
       "Description": "Rounding of the first optimization step, applied once per request: first = round down, last = round up, nearest = closest step (on the UTC clock).",
       "input": "select",
-      "select_options": ["nearest", "first", "last"],
+      "select_options": [
+        "nearest",
+        "first",
+        "last"
+      ],
       "default_value": "nearest",
       "unit": "none"
     },
@@ -370,7 +569,12 @@
       "friendly_name": "Load forecast method",
       "Description": "The load forecast method that will be used. The options are ‘csv’ to load a CSV file or ‘naive’ for a simple 1-day persistence model.",
       "input": "select",
-      "select_options": ["typical", "naive", "mlforecaster", "csv"],
+      "select_options": [
+        "typical",
+        "naive",
+        "mlforecaster",
+        "csv"
+      ],
       "default_value": "typical",
       "unit": "none"
     },
@@ -418,6 +622,27 @@
       "Description": "The maximum power that can be supplied to the utility grid in Watts (injection). Defaults to 9000.",
       "input": "int",
       "default_value": 9000,
+      "unit": "W"
+    },
+    "number_of_phases": {
+      "friendly_name": "Number of electrical phases",
+      "Description": "How many phases your household grid connection has: 1 (single-phase) or 2/3 (multi-phase, e.g. a Dutch driefasenaansluiting). Defaults to 1. When set to 2 or 3, EMHASS additionally caps the combined power of every phase-tagged deferrable load, battery and (if configured) uncontrolled household load/PV against maximum_power_from_grid_per_phase/maximum_power_to_grid_per_phase, so a single phase's fuse is never overloaded - on top of, not instead of, the existing whole-house maximum_power_from_grid/maximum_power_to_grid limit. At 1 (the default) this entire feature is inactive and nothing behaves differently.",
+      "input": "int",
+      "default_value": 1,
+      "unit": "count"
+    },
+    "maximum_power_from_grid_per_phase": {
+      "friendly_name": "Max power from grid, per phase",
+      "Description": "Only used when number_of_phases is 2 or 3. The maximum power any single phase (L1/L2/L3) may draw from the grid, in Watts - typically your connection's per-phase fuse rating (e.g. a 3x25A connection is about 5750W per phase). Accepts a single value, broadcast to every phase (the common case for a symmetric connection), or a list of exactly number_of_phases values for an asymmetric setup. This is additional to, not a replacement for, the whole-house maximum_power_from_grid limit above. Defaults to 4000.",
+      "input": "array.int",
+      "default_value": 4000,
+      "unit": "W"
+    },
+    "maximum_power_to_grid_per_phase": {
+      "friendly_name": "Max export power to grid, per phase",
+      "Description": "Only used when number_of_phases is 2 or 3. The maximum power any single phase (L1/L2/L3) may inject into the grid, in Watts. Same broadcast-or-per-phase-list shape as maximum_power_from_grid_per_phase. Additional to, not a replacement for, the whole-house maximum_power_to_grid limit above. Defaults to 4000.",
+      "input": "array.int",
+      "default_value": 4000,
       "unit": "W"
     },
     "inverter_is_hybrid": {
@@ -551,7 +776,10 @@
       "friendly_name": "Load cost method",
       "Description": "Define the method that will be used for load cost forecast. The options are ‘hp_hc_periods’ for peak and non-peak hours contracts, and ‘csv’ to load custom cost from CSV file.",
       "input": "select",
-      "select_options": ["hp_hc_periods", "csv"],
+      "select_options": [
+        "hp_hc_periods",
+        "csv"
+      ],
       "default_value": "hp_hc_periods",
       "unit": "none"
     },
@@ -560,7 +788,14 @@
       "Description": "A list of peak hour periods for load consumption from the grid. This is useful if you have a contract with peak and non-peak hours.",
       "input": "array.time",
       "default_value": {
-        "period_hp_template": [{ "start": "02:54" }, { "end": "15:24" }]
+        "period_hp_template": [
+          {
+            "start": "02:54"
+          },
+          {
+            "end": "15:24"
+          }
+        ]
       },
       "unit": "none",
       "requires": {
@@ -601,7 +836,10 @@
       "friendly_name": "PV power production price forecast method",
       "Description": "Define the method that will be used for PV power production price forecast. This is the price that is paid by the utility for energy injected into the grid. The options are ‘constant’ for a constant fixed value or ‘csv’ to load custom price forecasts from a CSV file.",
       "input": "select",
-      "select_options": ["constant", "csv"],
+      "select_options": [
+        "constant",
+        "csv"
+      ],
       "default_value": "constant",
       "unit": "none"
     },
@@ -642,7 +880,12 @@
       "friendly_name": "Weather forecast method",
       "Description": "This will define the weather forecast method that will be used. options are 'open-meteo', 'Solcast', 'solar.forecast' (forecast.solar) and 'csv' to load a CSV file. When loading a CSV file this will be directly considered as the PV power forecast in Watts.",
       "input": "select",
-      "select_options": ["open-meteo", "solcast", "solar.forecast", "csv"],
+      "select_options": [
+        "open-meteo",
+        "solcast",
+        "solar.forecast",
+        "csv"
+      ],
       "default_value": "open-meteo",
       "unit": "none"
     },
@@ -752,6 +995,40 @@
       "input": "array.int",
       "default_value": 1,
       "unit": "count"
+    },
+    "pv_horizon_learning_enabled": {
+      "friendly_name": "Learn a PV shading/horizon profile",
+      "Description": "Off (default): the PV forecast assumes a fully open sky, as always. On: the pv-horizon-refit action's learned per-direction horizon profile (trees, chimneys, neighbouring roofs) is applied to mask direct sunlight below the learned elevation at each compass direction. Has no effect until pv-horizon-refit has actually been run at least once - a missing profile silently means no masking, same as off.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "pv_horizon_refit_window_days": {
+      "friendly_name": "PV horizon refit window",
+      "Description": "How many days of actual PV production + Open-Meteo historical weather the pv-horizon-refit action compares against an unobstructed clear-sky simulation to learn the shading/horizon profile. Defaults to 60.",
+      "input": "int",
+      "default_value": 60,
+      "unit": "days"
+    },
+    "pv_horizon_refit_forgetting_factor": {
+      "friendly_name": "PV horizon refit forgetting factor",
+      "Description": "Weight (0-1) given to the previously-learned horizon profile each time pv-horizon-refit runs, blended against this window's own estimate. Higher = slower, more stable convergence across refits; lower = faster response to new data but noisier. Defaults to 0.7.",
+      "input": "float",
+      "default_value": 0.7,
+      "unit": "fraction"
+    },
+    "sensor_power_photovoltaics_per_panel": {
+      "friendly_name": "Sensor power photovoltaic, per panel",
+      "Description": "Optional: one PV power entity_id per physical panel (Watts) - for example from optimizers or microinverters. When set, the pv-horizon-refit action also learns a shading profile per panel, in addition to the combined system profile.",
+      "input": "array.string",
+      "default_value": "",
+      "unit": "none"
+    },
+    "pv_inverter_group": {
+      "friendly_name": "PV inverter sharing group",
+      "Description": "Per-entry group id (0 = none) for PV plant config entries that share one physical inverter - e.g. a central inverter with multiple independently-tracked MPPT strings. Entries with the same non-zero group id are simulated together with one shared inverter instead of each getting its own independent copy. Leave at the default (0, or omit) for the common case where every entry already represents its own independent inverter.",
+      "input": "array.int",
+      "default_value": 0,
+      "unit": "none"
     }
   },
   "Deferrable Loads": {
@@ -777,6 +1054,22 @@
       "input": "array.float",
       "default_value": 0.0,
       "unit": "W"
+    },
+    "load_phase": {
+      "friendly_name": "Electrical phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. Which physical phase(s) this load is wired to - a fixed property of your home's wiring, not something EMHASS chooses. A single value (L1/L2/L3) for a load on one leg, or a '+'-joined combination (e.g. 'L1+L2' for a 2-phase appliance, 'L1+L2+L3' for a fully 3-phase one) for a load wired across more than one phase - its power is then assumed evenly split across the named phases rather than counted on just one. Leave blank ('') to leave this load out of the per-phase power cap entirely (the default - fully backward compatible). Loads left unassigned are not protected against overloading a phase.",
+      "input": "array.select",
+      "select_options": [
+        "",
+        "L1",
+        "L2",
+        "L3",
+        "L1+L2",
+        "L1+L3",
+        "L2+L3",
+        "L1+L2+L3"
+      ],
+      "default_value": ""
     },
     "cost_forecast_per_deferrable_load": {
       "friendly_name": "Per-load cost forecast",
@@ -876,6 +1169,101 @@
       "input": "boolean",
       "default_value": false,
       "unit": "none"
+    },
+    "load_type": {
+      "friendly_name": "Load type",
+      "Description": "Select the control profile per load: program-based cycle (washer/dryer/dishwasher), fixed power splittable over time (e-bike charging), fixed power non-splittable block, or variable power and variable time.",
+      "input": "array.select",
+      "select_options": [
+        "program_based",
+        "fixed_power_splittable",
+        "fixed_power_non_splittable",
+        "variable_power_variable_time"
+      ],
+      "default_value": "program_based"
+    },
+    "load_names": {
+      "friendly_name": "Load names",
+      "Description": "Name per load tab (for example: Washing Machine, Dishwasher, Pool Pump).",
+      "input": "array.string",
+      "default_value": "load_1"
+    },
+    "load_dispatch_mode": {
+      "friendly_name": "Dispatch mode",
+      "Description": "Per-load optimization mode: hours (runtime via operating hours) or energy_kwh (deliver target energy). Program-based sequencing is controlled by the load type itself.",
+      "input": "array.select",
+      "select_options": [
+        "hours",
+        "energy_kwh"
+      ],
+      "default_value": "hours"
+    },
+    "load_programs": {
+      "friendly_name": "Program definitions",
+      "Description": "For program_based loads: JSON list of programs. Each program has name and power_pattern (comma-separated watts per step).",
+      "input": "array.string",
+      "default_value": "[]"
+    },
+    "is_manual_load": {
+      "friendly_name": "Manually-committed load",
+      "Description": "One per deferrable load. Enable to treat this load as manually-committed: EMHASS uses this load's own name/nominal power/operating hours (or its resolved WashData profile, if 'Use a WashData device' above is enabled) together with the ready/confirmation/program-select sensors below, instead of scheduling it automatically like a normal deferrable load. Requires 'Enable manually-committed loads' to be on.",
+      "input": "array.boolean",
+      "default_value": false
+    },
+    "manual_load_enabled": {
+      "friendly_name": "Enable manually-committed loads",
+      "Description": "Master switch for the manually-committed load behaviour below. Enables appliances that have no smart-plug control (e.g. a washing machine or dishwasher with only a physical delay-start timer) to be marked manual per-load via 'Manually-committed load'. When a manual load's ready sensor is turned on, EMHASS computes an optimal start time once and publishes it as an instruction - that commitment is then pinned and will not move on later re-optimizations, since the user has already physically set the appliance's timer.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "manual_load_deadline_hour": {
+      "friendly_name": "Deadline (HH:MM, optional)",
+      "Description": "One per deferrable load - only used when 'Manually-committed load' is enabled for that load. Optional latest time of day this load must be finished by. Leave empty to allow scheduling anywhere in the optimization horizon.",
+      "input": "array.string",
+      "default_value": [
+        ""
+      ]
+    },
+    "manual_load_confirm_power_sensor": {
+      "friendly_name": "Confirmation power sensor entity ID (optional)",
+      "Description": "One per deferrable load - only used when 'Manually-committed load' is enabled for that load. Optional Home Assistant entity ID of a power sensor (e.g. a smart plug that can measure but not safely switch the appliance). When set, EMHASS uses it only to detect that the appliance has actually started, to automatically clear the commitment - never to control the appliance.",
+      "input": "array.string",
+      "default_value": [
+        ""
+      ]
+    },
+    "manual_load_program_select_sensor": {
+      "friendly_name": "Program select sensor entity ID (optional)",
+      "Description": "One per deferrable load - only used when 'Manually-committed load' is enabled for that load and 'WashData device' above resolved more than one learned program. The Home Assistant entity ID of a select you set to the program you're about to run (e.g. select.wasmachine_cyclusprogramma, an entity WashData already provides). EMHASS matches its current option against the discovered programs and pins the plan to that exact one; without it, or while it's left on \"auto_detect\", EMHASS falls back to the most-used discovered program.",
+      "input": "array.string",
+      "default_value": [
+        ""
+      ]
+    },
+    "manual_load_ready_sensor": {
+      "friendly_name": "Ready sensor entity ID",
+      "Description": "One per deferrable load - only used when 'Manually-committed load' is enabled for that load. The Home Assistant entity ID of an input_boolean (or similar) that the user turns on to signal they want this load to run. EMHASS reads this each optimization cycle to decide whether to commit a start time for that load.",
+      "input": "array.string",
+      "default_value": [
+        ""
+      ]
+    },
+    "load_washdata_enabled": {
+      "friendly_name": "Use a WashData device",
+      "Description": "Only relevant for the 'program_based' load type above. Enable to link this load to a real appliance tracked by the WashData 'ha_washdata' custom integration, revealing the device picker below instead of hand-typing programs/power values.",
+      "input": "array.boolean",
+      "default_value": false
+    },
+    "load_washdata_device": {
+      "friendly_name": "WashData device",
+      "Description": "Only shown when 'Use a WashData device' above is enabled. Pick the appliance tracked by the WashData 'ha_washdata' custom integration (matching its sensor.<device>_profiel_<program>_aantal / binary_sensor.<device>_actief entities). EMHASS discovers every learned program for that device fresh each optimization cycle (unlike most other per-load fields, this is never frozen at config-save time), and uses the most-used program's learned power_profile/power_profile_interval_min - and its implied duration - instead of this load's flat nominal_power_of_deferrable_loads/operating_hours_of_each_deferrable_load. See 'Program select sensor' below to pin a specific program instead of the most-used one. Falls back gracefully to the flat model if no learned program is found yet.",
+      "input": "array.select",
+      "select_options": [
+        ""
+      ],
+      "default_value": [
+        ""
+      ]
     }
   },
   "Battery": {
@@ -895,6 +1283,22 @@
       "maximum": 100,
       "unit": "count"
     },
+    "battery_phase": {
+      "friendly_name": "Electrical phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. Which physical phase(s) this battery's inverter is wired to - a fixed property of your installation. A single value (L1/L2/L3), or a '+'-joined combination (e.g. 'L1+L2', 'L1+L2+L3') for a genuinely multi-phase inverter - its power is then assumed evenly split across the named phases rather than counted on just one. With number_of_batteries > 1, accepts a single value (broadcast to every battery) or a list of exactly number_of_batteries entries. Leave blank ('') to leave a battery out of the per-phase power cap entirely (the default).",
+      "input": "array.select",
+      "select_options": [
+        "",
+        "L1",
+        "L2",
+        "L3",
+        "L1+L2",
+        "L1+L3",
+        "L2+L3",
+        "L1+L2+L3"
+      ],
+      "default_value": ""
+    },
     "set_use_battery_identification": {
       "friendly_name": "Use battery self-identification",
       "Description": "Opt-in, default off. When enabled, EMHASS learns the battery usable capacity and round-trip efficiency from Home Assistant history (signed battery power and measured state of charge) instead of relying only on the hand-entered values. It requires set_use_battery to be true and the sensor_power_battery and sensor_battery_state_of_charge sensors. In v1 this is advisory only: it never changes the configured battery values used by the optimizer. Defaults to false.",
@@ -906,7 +1310,10 @@
       "friendly_name": "Battery identification trust tier",
       "Description": "Controls what battery self-identification does with its estimate. 'observe' (default) writes the estimate to a JSON file and the log only. 'suggest' additionally publishes two read-only Home Assistant sensors (identified capacity and round-trip efficiency) and logs a recommendation. Neither tier changes the configured battery values used by the optimizer. Defaults to 'observe'.",
       "input": "select",
-      "select_options": ["observe", "suggest"],
+      "select_options": [
+        "observe",
+        "suggest"
+      ],
       "default_value": "observe",
       "unit": "none"
     },
@@ -1061,14 +1468,14 @@
       "unit": "count"
     },
     "battery_soc_deficit_threshold": {
-    "friendly_name": "Battery SOC deficit threshold",
-    "Description": "The SOC threshold below which deficit penalties apply. For example, 0.20 for 20% SOC. Penalties are applied for every hour and every kWh the SOC is below this value. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries.",
-    "input": "array.float",
-    "default_value": 0.4,
-    "maximum": 1,
-    "requires": {
-      "set_use_battery": true
-    }
+      "friendly_name": "Battery SOC deficit threshold",
+      "Description": "The SOC threshold below which deficit penalties apply. For example, 0.20 for 20% SOC. Penalties are applied for every hour and every kWh the SOC is below this value. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries.",
+      "input": "array.float",
+      "default_value": 0.4,
+      "maximum": 1,
+      "requires": {
+        "set_use_battery": true
+      }
     },
     "battery_soc_deficit_cost": {
       "friendly_name": "Battery SOC deficit cost",
@@ -1077,7 +1484,7 @@
       "default_value": 0.0,
       "requires": {
         "set_use_battery": true
-    }
+      }
     },
     "battery_soc_surplus_threshold": {
       "friendly_name": "Battery SOC surplus threshold",
@@ -1087,7 +1494,7 @@
       "maximum": 1,
       "requires": {
         "set_use_battery": true
-    }
+      }
     },
     "battery_soc_surplus_cost": {
       "friendly_name": "Battery SOC surplus cost",
@@ -1096,7 +1503,7 @@
       "default_value": 0.0,
       "requires": {
         "set_use_battery": true
-    }
+      }
     },
     "battery_soc_final_reward_factor": {
       "friendly_name": "Battery SOC final reward factor",
@@ -1114,6 +1521,1053 @@
       "input": "boolean",
       "default_value": false,
       "unit": "none"
+    }
+  },
+  "Heat Pump": {
+    "set_use_heatpump": {
+      "friendly_name": "Enable heat pump",
+      "Description": "Set to true to enable heat pump optimization and thermal comfort scheduling.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "heatpump_config_mode": {
+      "friendly_name": "Configuration mode",
+      "Description": "room_list: configure heating per room below (Rooms section), each using the model chosen in 'Thermal model family'. graph_topology: ignore the room list entirely and instead configure the whole heating system as a graph (Heat topology below) - lets you express hybrid setups (e.g. gas + heat pump feeding the same buffer) that a flat room list can't. Most single-heat-pump setups want room_list.",
+      "input": "select",
+      "select_options": [
+        "room_list",
+        "graph_topology"
+      ],
+      "default_value": "room_list"
+    },
+    "heatpump_multi_room_enabled": {
+      "friendly_name": "Multiple independently-managed rooms",
+      "Description": "Off (default): the Rooms tab shows one simplified room - hides only the fields that need more than one room to mean anything (thermal coupling between rooms, shared heat-source group, which heat pump unit). On: also shows those for as many independently-managed rooms as you need. Per-room sensors (blind/door/window wiring) are always shown regardless of this toggle - a single room can have its own real sensors too. Both settings write to the exact same underlying room configuration - this only changes how much of it the UI shows you.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "heatpump_model_family": {
+      "friendly_name": "Thermal model family",
+      "Description": "Per-room demand model used in room_list mode: simple (thermal-loss-only, the long-standing default), physics (real envelope/RC-network demand model using the per-room fields on the Rooms tab), machine_learning/deep_learning (selectable now, currently behave like simple - live dispatch integration for the two-stage/PINN models is a separate, future change).",
+      "input": "select",
+      "select_options": [
+        "simple",
+        "physics",
+        "machine_learning",
+        "deep_learning"
+      ],
+      "default_value": "simple",
+      "requires": {
+        "heatpump_config_mode": "room_list"
+      }
+    },
+    "heatpump_dispatch_model": {
+      "friendly_name": "Advanced model driving dispatch",
+      "Description": "Global choice of which fitted advanced model drives live dispatch for every configured room: none (default, dispatch uses the 'Thermal model family' fallback above for all rooms), arx_model (all rooms use the fitted ARX self-learning model where available), rc_model (all rooms use the fitted RC physics model where available). Applies uniformly to all rooms - a mix of ARX for some rooms and RC for others is not supported. A room whose fit isn't eligible for dispatch still falls back to the 'Thermal model family' model regardless of this setting.",
+      "input": "select",
+      "select_options": [
+        "none",
+        "arx_model",
+        "rc_model"
+      ],
+      "default_value": "none",
+      "requires": {
+        "heatpump_config_mode": "room_list"
+      }
+    },
+    "heatpump_is_hybrid": {
+      "friendly_name": "Hybrid heat pump (gas + electric)",
+      "Description": "Enable if the system is hybrid (electric heat pump + gas boiler).",
+      "input": "boolean",
+      "default_value": false
+    },
+    "heatpump_can_cool": {
+      "friendly_name": "Heat pump can cool",
+      "Description": "Enable if the heat pump supports both heating and cooling.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "heatpump_dispatch_control_entity": {
+      "friendly_name": "Whole-house heat pump on/off entity (HA entity)",
+      "Description": "Home Assistant switch entity_id for the whole-house heat pump's on/off control. EMHASS never calls this entity's service directly - it only publishes a dispatch target sensor for a companion HA automation to apply. Its live init-temperature and the rc-model-refit/hybrid-heatpump-model-refit physics fits all reuse the first configured Rooms-tab heatpump_room_temp_sensors entry - at least one room with a sensor must be configured for any of these whole-house features to work.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_dispatch_min_temperature": {
+      "friendly_name": "Whole-house dispatch minimum temperature",
+      "Description": "Minimum indoor temperature used as a hard thermal_battery constraint for the whole-house heat pump dispatch load.",
+      "input": "float",
+      "default_value": 18.0,
+      "unit": "°C"
+    },
+    "heatpump_dispatch_max_temperature": {
+      "friendly_name": "Whole-house dispatch maximum temperature",
+      "Description": "Maximum indoor temperature used as a hard thermal_battery constraint for the whole-house heat pump dispatch load.",
+      "input": "float",
+      "default_value": 22.0,
+      "unit": "°C"
+    },
+    "heatpump_dispatch_target_temperature": {
+      "friendly_name": "Whole-house dispatch target temperature",
+      "Description": "Fallback target indoor temperature for the whole-house heat pump dispatch load.",
+      "input": "float",
+      "default_value": 20.0,
+      "unit": "°C"
+    },
+    "heatpump_dispatch_nominal_power": {
+      "friendly_name": "Whole-house dispatch nominal power",
+      "Description": "Nominal heating power of the whole-house heat pump, used by the thermal_battery model for the dispatch load.",
+      "input": "float",
+      "default_value": 3000.0,
+      "unit": "W"
+    },
+    "heatpump_dispatch_supply_temperature": {
+      "friendly_name": "Whole-house dispatch supply temperature",
+      "Description": "Heating supply/flow temperature used to estimate the heat pump COP for the dispatch load.",
+      "input": "float",
+      "default_value": 35.0,
+      "unit": "°C"
+    },
+    "heatpump_dispatch_volume": {
+      "friendly_name": "Whole-house dispatch air/water volume",
+      "Description": "Effective volume used by the thermal_battery model to convert heat input into a temperature change for the dispatch load.",
+      "input": "float",
+      "default_value": 20.0,
+      "unit": "m³"
+    },
+    "heatpump_weather_use_own_sensors": {
+      "friendly_name": "Use my own weather sensors",
+      "Description": "On (default): each weather field below (outdoor temperature, wind, GHI/DNI/DHI) uses its own configured sensor where one is set, and falls back to Open-Meteo's historical weather data for any field left blank - no behavior change if every field is already filled in. Off: Open-Meteo is used for all of them regardless of what's configured, useful when a specific sensor (e.g. an outdoor temperature probe in direct sun) is unreliable rather than simply missing.",
+      "input": "boolean",
+      "default_value": true
+    },
+    "heatpump_weather_ghi_sensor": {
+      "friendly_name": "Weather GHI sensor (HA entity)",
+      "Description": "Home Assistant entity_id for global horizontal irradiance (GHI).",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_weather_dni_sensor": {
+      "friendly_name": "Weather DNI sensor (HA entity)",
+      "Description": "Home Assistant entity_id for direct normal irradiance (DNI).",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_weather_dhi_sensor": {
+      "friendly_name": "Weather DHI sensor (HA entity)",
+      "Description": "Home Assistant entity_id for diffuse horizontal irradiance (DHI).",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_weather_wind_speed_sensor": {
+      "friendly_name": "Weather wind speed sensor (HA entity)",
+      "Description": "Home Assistant entity_id for wind speed.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_weather_wind_direction_sensor": {
+      "friendly_name": "Weather wind direction sensor (HA entity)",
+      "Description": "Home Assistant entity_id for wind direction.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_weather_humidity_sensor": {
+      "friendly_name": "Weather humidity sensor (HA entity)",
+      "Description": "Home Assistant entity_id for relative humidity.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_refit_window_days": {
+      "friendly_name": "Refit training window (all models)",
+      "Description": "Shared default 'how many days of history to retrieve' for the RC, ARX, and hybrid heat pump models' own refit/tune actions - used whenever a given model's own training-window field (below, in its own section) is left empty. 180 days spans a full winter-to-summer transition, so a refit doesn't only ever see one season's worth of behavior - a shorter window adapts faster to recent changes but risks the model forgetting how the house behaves in weather it hasn't seen for months.",
+      "input": "int",
+      "default_value": 180,
+      "unit": "days"
+    },
+    "heatpump_refit_max_electric_mae_w": {
+      "friendly_name": "Refit electric acceptance threshold (ARX + hybrid)",
+      "Description": "Shared default acceptance threshold for the ARX and hybrid heat pump models' own electric-power refit MAE - used whenever a given model's own threshold field (below, in its own section) is left empty. A refit whose held-out electric-power fit MAE exceeds this is rejected, keeping the previously deployed model in place.",
+      "input": "float",
+      "default_value": 150.0,
+      "unit": "W"
+    },
+    "heatpump_refit_max_gas_mae_m3": {
+      "friendly_name": "Refit gas acceptance threshold (ARX + hybrid)",
+      "Description": "Shared default acceptance threshold for the ARX and hybrid heat pump models' own gas-consumption refit MAE - used whenever a given model's own threshold field (below, in its own section) is left empty. Only relevant when heatpump_gas_meter_sensor is configured.",
+      "input": "float",
+      "default_value": 0.02,
+      "unit": "m³"
+    },
+    "heatpump_refit_opening_relabel_iterations": {
+      "friendly_name": "Opening/door relabel iterations (RC + ARX)",
+      "Description": "Shared default iteration count for the RC and ARX models' own retroactive opening/door relabeling loops - used whenever a given model's own iterations field (below, in its own section) is left empty. How many fit -> smooth-residuals -> relabel -> refit passes to run per refit - a small fixed count, not a convergence-detection loop.",
+      "input": "int",
+      "default_value": 2
+    },
+    "heatpump_refit_blind_relabel_iterations": {
+      "friendly_name": "Blind-position relabel iterations (RC + ARX)",
+      "Description": "Shared default iteration count for the RC and ARX models' own retroactive blind-position relabeling loops - used whenever a given model's own iterations field (below, in its own section) is left empty. One higher than the opening-relabel default: the first pass is a weaker heuristic bootstrap (no fitted blind coefficient exists yet), so one extra calibrated pass meaningfully improves on that weaker start.",
+      "input": "int",
+      "default_value": 3
+    },
+    "heatpump_power_sensor": {
+      "friendly_name": "Heat pump electric power sensor (HA entity)",
+      "Description": "Home Assistant entity_id for real-time heat pump electrical power in watts. A cumulative kWh energy meter also works - refits automatically detect a cumulative reading (values that only ever rise) and convert it to an average power in W (assuming the meter's cumulative unit is kWh) before fitting. Also used live during naive-mpc-optim (together with the duty sensor below) by the sensorless window/door-open Kalman detector, to know how much heat was actually delivered since the last dispatch cycle.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_flow_temp_sensor": {
+      "friendly_name": "Flow temperature sensor (HA entity, optional)",
+      "Description": "Home Assistant entity_id for measured heating circuit flow temperature in °C.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_building_mass_class": {
+      "friendly_name": "Building thermal mass class (optional)",
+      "Description": "How heavy/massive the building's construction is (very_light e.g. lightweight timber frame, light, medium, heavy, very_heavy e.g. solid masonry/concrete) - used as a starting-point anchor for the thermal-mass physics model's own mass_tau_h (interior thermal mass time constant), based on ISO 13790's own building heat-capacity classification. Like facade orientation, this is a strong anchor, NOT a hard lock - rc-model-refit can still learn a different value if real data clearly disagrees. Floor area is deliberately not asked for here - it cancels out of the calculation and would not change the result. Leave empty to fit mass_tau_h freely from data, same as today.",
+      "input": "select",
+      "select_options": [
+        "",
+        "very_light",
+        "light",
+        "medium",
+        "heavy",
+        "very_heavy"
+      ],
+      "default_value": ""
+    },
+    "heatpump_emitter_type": {
+      "friendly_name": "Heat emitter type (optional)",
+      "Description": "The type of heat emitter (convector, radiator, floor_heating) - used as a starting-point anchor for the thermal-mass physics model's own tau_emit_h (heat-emitter response time), a strong anchor rather than a hard lock, same as facade orientation and building thermal mass above. Only fill this in if EVERY room covered by the indoor temperature sensor uses the SAME emitter type - if you have a mix (e.g. some rooms on floor heating, others on radiators), leave this empty and let the model fit one blended value from data instead of guessing which type dominates.",
+      "input": "select",
+      "select_options": [
+        "",
+        "convector",
+        "radiator",
+        "floor_heating"
+      ],
+      "default_value": ""
+    },
+    "heatpump_gas_meter_sensor": {
+      "friendly_name": "Gas meter sensor (hybrid, HA entity)",
+      "Description": "Home Assistant entity_id for gas usage when hybrid operation is enabled. Either a raw cumulative meter totalizer (the usual state_class=total_increasing HA convention) or an already-incremental consumption-per-interval sensor works - refits automatically detect a cumulative reading (values that only ever rise) and convert it to a per-interval delta before fitting.",
+      "input": "string",
+      "default_value": "",
+      "requires": {
+        "heatpump_is_hybrid": true
+      }
+    },
+    "heatpump_outdoor_temp_sensor": {
+      "friendly_name": "Outdoor temperature sensor (HA entity)",
+      "Description": "Home Assistant entity_id for measured outdoor temperature history, used to fit/refit the thermal-mass physics model (rc-model-refit action).",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_duty_sensor": {
+      "friendly_name": "Heat pump duty/on-off sensor (HA entity)",
+      "Description": "Home Assistant entity_id for the heat pump's measured on/off or duty-cycle state history, used to fit/refit the thermal-mass physics model (rc-model-refit action). Also used live during naive-mpc-optim by the sensorless window/door-open Kalman detector - see 'Heat pump electric power sensor' above.",
+      "input": "string",
+      "default_value": ""
+    },
+    "heatpump_target_temp_sensor": {
+      "friendly_name": "Thermostat target temperature sensor (HA entity)",
+      "Description": "Home Assistant entity_id for the target thermostat temperature. Visible only when control strategy is 'thermostat_sensor'.",
+      "input": "string",
+      "default_value": "",
+      "requires": {
+        "heatpump_control_mode": "thermostat_sensor"
+      }
+    },
+    "heatpump_max_deviation": {
+      "friendly_name": "Max weather-curve deviation (°C)",
+      "Description": "Maximum allowed deviation from the weather curve flow temperature.",
+      "input": "float",
+      "default_value": 10.0,
+      "requires": {
+        "heatpump_control_mode": "weather_curve"
+      }
+    },
+    "rc_model_refit_enabled": {
+      "friendly_name": "Enable RC physics model auto-refit",
+      "Description": "Periodically refit a first-principles thermal-mass (RC) physics model of every configured room's own temperature against fresh Home Assistant history (rc-model-refit action), and deploy it for dispatch. Requires use_influxdb and at least one room with heatpump_room_temp_sensors configured. Each room is judged independently against rc_model_refit_max_mae_c - a room whose fit doesn't clear the gate keeps its previously deployed model, if any. A fit from this refit CAN change live dispatch - but only once heatpump_dispatch_model (above) is set to rc_model; until then this model is informational only. Tuning (thermal-models-tune) warm-starts every room's fit from its currently-deployed parameters instead of a full search.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "rc_model_refit_window_days": {
+      "friendly_name": "RC model refit training window",
+      "Description": "How many days of history to retrieve for each RC model refit. Leave empty to use the shared heatpump_refit_window_days default instead.",
+      "input": "string",
+      "default_value": "",
+      "unit": "days"
+    },
+    "rc_model_refit_max_mae_c": {
+      "friendly_name": "RC model refit acceptance threshold",
+      "Description": "A room's refit is only deployed if its held-out room-temperature MAE, measured on a chronological slice of the refit window never used for fitting, is under this threshold. A worse fit is logged as an error and that room's previously deployed model is left in place.",
+      "input": "float",
+      "default_value": 1.5,
+      "unit": "°C"
+    },
+    "rc_model_refit_phase_robust_enabled": {
+      "friendly_name": "RC model phase-robust fitting",
+      "Description": "Off by default. When on, each fit is scored jointly across rc_model_refit_num_phases different segment-start alignments instead of a single fixed one, avoiding a fit that quietly overfits to whatever time-of-day happens to land on a segment boundary. Increases fit cost roughly linearly with the number of phases.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "rc_model_refit_num_phases": {
+      "friendly_name": "RC model phase-robust segment count",
+      "Description": "Number of segment-start alignments to jointly fit against when rc_model_refit_phase_robust_enabled is on. Ignored otherwise.",
+      "input": "int",
+      "default_value": 4
+    },
+    "rc_model_refit_fit_electric_power_enabled": {
+      "friendly_name": "RC model: also fit electric power",
+      "Description": "Off by default. When on and heatpump_power_sensor is configured, adds a joint electric-power residual to every room's fit, so the physics parameters are also constrained to explain measured electrical draw, not just room temperature.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "rc_model_refit_fit_gas_consumption_enabled": {
+      "friendly_name": "RC model: also fit gas consumption",
+      "Description": "Off by default. Requires rc_model_refit_fit_electric_power_enabled and a configured heatpump_gas_meter_sensor. Adds a joint gas-consumption residual alongside the electric one, for a hybrid heat pump.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "rc_model_coupling_source": {
+      "friendly_name": "Room coupling: manual vs. learned (RC model)",
+      "Description": "'informational' (default): any per-pair thermal coupling coefficient the RC model fits for a declared heatpump_room_coupled_neighbors pair is only published/logged, so you can compare it against your own manually-entered heatpump_room_coupling_conductance - the manual value keeps driving real dispatch decisions unchanged. 'auto_dispatch': for any pair the RC model actually fitted this round, its coefficient overrides the manual value used by the live optimizer (heatpump_room_coupling_conductance stays as the fallback for any pair it didn't cover). Only switch to auto_dispatch once you've compared the two and trust the learned value.",
+      "input": "select",
+      "select_options": [
+        "informational",
+        "auto_dispatch"
+      ],
+      "default_value": "informational"
+    },
+    "arx_model_refit_enabled": {
+      "friendly_name": "Enable ARX model auto-refit",
+      "Description": "Periodically refit an online-adaptive (RLS) multi-room model of electric power, gas consumption (if a gas sensor is configured), and every configured room's own temperature, against fresh Home Assistant history (arx-model-refit action), and deploy it for arx-model-forecast to use. Requires use_influxdb, heatpump_power_sensor and heatpump_duty_sensor, plus at least one room with heatpump_room_temp_sensors configured. Rooms declared as coupled_neighbors of each other let the model learn a thermal coupling coefficient between them from history, in addition to the manually-entered heatpump_room_coupling_conductance - see arx_model_coupling_source for how the two relate. Unlike rc_model_refit_enabled/hybrid_heatpump_refit_enabled above (both informational only), a fit from this refit CAN change live dispatch - but only once heatpump_dispatch_model (above) is set to arx_model; until then this model is informational too. Tuning (thermal-models-tune) searches this model's forgetting_factor/ridge and deploys immediately - it does not update these config defaults, so a later plain refit reverts to them unless you copy the winning values from the tune result into config yourself.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "arx_model_refit_window_days": {
+      "friendly_name": "ARX model refit training window",
+      "Description": "How many days of history to retrieve for each ARX model refit. Leave empty to use the shared heatpump_refit_window_days default instead.",
+      "input": "string",
+      "default_value": "",
+      "unit": "days"
+    },
+    "arx_model_forgetting_factor": {
+      "friendly_name": "ARX model RLS forgetting factor",
+      "Description": "Recursive-least-squares forgetting factor (0-1]. Lower values adapt faster to recent data but are noisier; 1.0 is a plain (non-forgetting) fit that weighs the whole refit window equally.",
+      "input": "float",
+      "default_value": 0.995
+    },
+    "arx_model_ridge": {
+      "friendly_name": "ARX model RLS ridge",
+      "Description": "Initial RLS regularisation strength. Larger values start the fit more conservatively (slower initial adaptation, more resistant to noise); smaller values adapt faster but can overreact to a noisy start.",
+      "input": "float",
+      "default_value": 10.0
+    },
+    "arx_model_refit_max_electric_mae_w": {
+      "friendly_name": "ARX model refit electric acceptance threshold",
+      "Description": "A refit is only deployed if its electric-power fit MAE (this field), its gas-consumption fit MAE (when a gas sensor is configured), and every room's own temperature fit MAE are all under their thresholds, measured on a held-out chronological slice of the refit window. A worse fit is logged as an error and the previous model is left in place. Leave empty to use the shared heatpump_refit_max_electric_mae_w default instead.",
+      "input": "string",
+      "default_value": "",
+      "unit": "W"
+    },
+    "arx_model_refit_max_gas_mae_m3": {
+      "friendly_name": "ARX model refit gas acceptance threshold",
+      "Description": "Only used when heatpump_gas_meter_sensor is configured (ignored for a pure-electric refit). Same held-out acceptance gate as the electric threshold above, for the gas-consumption fit. Leave empty to use the shared heatpump_refit_max_gas_mae_m3 default instead.",
+      "input": "string",
+      "default_value": "",
+      "unit": "m³"
+    },
+    "arx_model_coupling_enabled": {
+      "friendly_name": "Learn inter-room thermal coupling",
+      "Description": "When on (default), rooms declared as heatpump_room_coupled_neighbors of each other get an extra feature in the ARX model fit so the model can learn a thermal coupling coefficient between them, in addition to their own temperature dynamics. When off, every room is fit independently (degrades gracefully to single-zone behaviour) - useful for a single-room install, or to rule out the coupling features while diagnosing a fit.",
+      "input": "boolean",
+      "default_value": true
+    },
+    "arx_model_coupling_source": {
+      "friendly_name": "Room coupling: manual vs. learned",
+      "Description": "'informational' (default): the learned per-pair coupling coefficient is only published/logged, so you can compare it against your own manually-entered heatpump_room_coupling_conductance - the manual value keeps driving real dispatch decisions unchanged. 'auto_dispatch': for any pair the learned model actually covers, its fitted coefficient overrides the manual value used by the live optimizer (heatpump_room_coupling_conductance stays as the fallback for any pair the learned model doesn't cover). Only switch to auto_dispatch once you've compared the two and trust the learned value - a room pair held at a near-constant temperature difference can produce an unreliable learned coefficient regardless of how much history is used.",
+      "input": "select",
+      "select_options": [
+        "informational",
+        "auto_dispatch"
+      ],
+      "default_value": "informational"
+    },
+    "arx_model_dispatch_max_cache_age_solves": {
+      "friendly_name": "ARX/RC dispatch reference-pass cache age",
+      "Description": "How many solves the two-pass solver's cached reference temperature trajectory may be reused for before being refreshed with a fresh reference pass (see the two-pass solver used by arx_model/rc_model dispatch). Lower values track the model's own prediction more closely at the cost of a slower (two-solve) tick more often; 0 forces a fresh reference pass on every single solve.",
+      "input": "int",
+      "default_value": 6
+    }
+  },
+  "Heat Pump Units": {
+    "heatpump_number_of_units": {
+      "friendly_name": "Number of heat pump units",
+      "Description": "How many separate physical heat pump units this house has. Almost always 1 - only increase this if you genuinely have more than one independent heat pump (e.g. one per wing of the house), each with its own nominal power and control strategy.",
+      "input": "int",
+      "default_value": 1
+    },
+    "heatpump_unit_name": {
+      "friendly_name": "Unit name",
+      "Description": "A short, recognizable name for this heat pump unit.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_unit_nominal_power": {
+      "friendly_name": "Nominal power (W)",
+      "Description": "Maximum electrical input power of this heat pump unit in watts. Used for the shared-power-group cap for rooms assigned to this unit (see 'Room heat pump unit' in Rooms), and as this unit's own contribution to the whole-house aggregate duty signal.",
+      "input": "array.float",
+      "default_value": 3000.0,
+      "unit": "W"
+    },
+    "heatpump_unit_control_mode": {
+      "friendly_name": "Control strategy",
+      "Description": "fixed (default): rooms on this unit use their own static 'Room supply temperature'. weather_curve: only for a room also getting ARX dispatch ('Advanced model driving dispatch' on the Heat Pump tab set to arx_model) - lets the optimizer treat that room's supply/flow temperature as a genuine decision variable, bounded by this unit's own weather curve below, instead of a frozen constant. Requires the room to be the only heatpump_group_member sharing this unit; a room sharing this unit with others falls back to fixed behavior with a visible note in its own refit/tune/forecast results.",
+      "input": "array.select",
+      "select_options": [
+        "fixed",
+        "weather_curve"
+      ],
+      "default_value": "fixed"
+    },
+    "heatpump_unit_curve_slope": {
+      "friendly_name": "Weather curve slope",
+      "Description": "Only used when this unit's 'Control strategy' is weather_curve. Weather-curve slope: supply_temp = slope × outdoor_temp + intercept. Typically negative (e.g. -1.0): colder outdoor temperature leads to higher supply temperature.",
+      "input": "array.float",
+      "default_value": -1.0
+    },
+    "heatpump_unit_curve_intercept": {
+      "friendly_name": "Weather curve intercept (°C)",
+      "Description": "Only used when this unit's 'Control strategy' is weather_curve. Weather-curve intercept: supply_temp = slope × outdoor_temp + intercept.",
+      "input": "array.float",
+      "default_value": 40.0,
+      "unit": "°C"
+    },
+    "heatpump_unit_supply_temp_min": {
+      "friendly_name": "Minimum supply temperature (°C)",
+      "Description": "Only used when this unit's 'Control strategy' is weather_curve. Lower bound the optimizer may pick for this unit's supply temperature, regardless of what the weather curve alone would give.",
+      "input": "array.float",
+      "default_value": 20.0,
+      "unit": "°C"
+    },
+    "heatpump_unit_supply_temp_max": {
+      "friendly_name": "Maximum supply temperature (°C)",
+      "Description": "Only used when this unit's 'Control strategy' is weather_curve. Upper bound the optimizer may pick for this unit's supply temperature, regardless of what the weather curve alone would give.",
+      "input": "array.float",
+      "default_value": 70.0,
+      "unit": "°C"
+    }
+  },
+  "Rooms": {
+    "heatpump_number_of_rooms": {
+      "friendly_name": "Number of rooms",
+      "Description": "Number of controlled rooms. This defines how many room tabs and room-level sensor entries are used.",
+      "input": "int",
+      "default_value": 1
+    },
+    "heatpump_room_names": {
+      "friendly_name": "Room name",
+      "Description": "List of room names used for room sub-tab labels. Keep the same order as room sensor arrays.",
+      "input": "array.string",
+      "default_value": "room_1"
+    },
+    "heatpump_room_phase": {
+      "friendly_name": "Electrical phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. Which physical phase(s) this room's electrical heating draw is wired to - a fixed property of your home's wiring. A single value (L1/L2/L3), or a '+'-joined combination (e.g. 'L1+L2' for a 2-phase compressor, 'L1+L2+L3' for a fully 3-phase one) for a heat pump wired across more than one phase - its power is then assumed evenly split across the named phases rather than counted on just one. Leave blank ('') to leave this room out of the per-phase power cap entirely (the default).",
+      "input": "array.select",
+      "select_options": [
+        "",
+        "L1",
+        "L2",
+        "L3",
+        "L1+L2",
+        "L1+L3",
+        "L2+L3",
+        "L1+L2+L3"
+      ],
+      "default_value": ""
+    },
+    "heatpump_room_temp_sensors": {
+      "friendly_name": "Room temperature sensors (HA entities, required)",
+      "Description": "Home Assistant temperature sensor entity_ids per room. For multiple sensors in one room, enter a comma-separated list (e.g. sensor.room1_temp_1,sensor.room1_temp_2). Keep room order aligned with room names.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_valve_sensors": {
+      "friendly_name": "Room TRV valve position sensors (HA entities, optional)",
+      "Description": "Optional HA sensor entity_ids for thermostatic valve position per room. For multiple sensors in one room, enter a comma-separated list. Expected value range is 0 to 1 (0=closed, 1=open).",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_valve_mode": {
+      "friendly_name": "Room TRV valve mode",
+      "Description": "Whether this room's TRV (above) is modulating (continuously variable position, e.g. 0-1) or on/off (binary open/closed, only ever reports 0 or 1). Currently informational/documentation only - it isn't yet read by any dispatch logic - but it's picked up as a feature by the ML/two-stage thermal model, and prevents misreading an on/off valve's 0-or-1 readings as a smooth modulating signal.",
+      "input": "array.select",
+      "select_options": [
+        "modulating",
+        "on_off"
+      ],
+      "default_value": "modulating"
+    },
+    "heatpump_room_blind_sensors": {
+      "friendly_name": "Room blind/shading sensors (HA entities, optional)",
+      "Description": "Optional HA sensor entity_ids for blind or shading position per room. For multiple sensors in one room, enter a comma-separated list. Expected value range is 0 to 1 (0=open/no shading, 1=fully closed/max shading) - a raw Home Assistant 'cover' entity's native current_position is usually the OPPOSITE polarity and a 0-100 scale, so pointing this directly at a cover entity will likely need an inverting/normalizing template sensor first (this field is not auto-detected or rescaled). Now actually used: reduces direct solar gain for a 'physics' family room with 'Room blind/shading type' set (below), and feeds the ARX model's own learned blind-effectiveness feature for a self-learning room - both leave shading at 0 (no effect) when this sensor is left unset.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_blind_type": {
+      "friendly_name": "Room blind/shading type",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics AND 'Room blind/shading sensors' (above) is configured for this room. Physics model for how this room's shading reduces solar gain - applied to the DIRECT solar component only (diffuse gain, from the whole sky dome, is never blocked by either type). 'screen' = a blind sitting flush on the window glass, blocks a fraction of direct sun equal to its own position regardless of the sun's angle. 'awning' (e.g. a knikarmscherm) = projects outward above the window, only blocks direct sun once the sun is high enough in the sky - little to no effect in early morning, late evening, or winter. 'none' (default) disables shading entirely. A self-learning room using the ARX model ignores this field completely - it learns its own blind's real effectiveness directly from data instead (see 'Self-learning dispatch' further down).",
+      "input": "array.select",
+      "select_options": [
+        "none",
+        "screen",
+        "awning"
+      ],
+      "default_value": "none",
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_blind_infer_additional": {
+      "friendly_name": "Room: infer additional un-sensored blind/shading",
+      "Description": "For a room that already has a real blind/shading sensor (above) but ALSO has other un-sensored shading (e.g. a second window with its own blind) - infers the room's true aggregate shading from thermal residuals, purely as an ADDITION on top of the real sensor's reading: the combined position is always at least as shaded as the real sensor reports, a second closed (but un-sensored) blind can only add more shading, never less. Applies to both retroactive relabeling (requires 'Enable retroactive blind-position relabeling' below to also be on) and the live per-cycle estimate. Only makes sense for a room that already has a blind sensor configured (a room with none is already fully covered by the existing sensorless inference path). Leave off (default) for a room whose configured sensor already covers every blind.",
+      "input": "array.boolean",
+      "default_value": false
+    },
+    "heatpump_room_opening_sensors": {
+      "friendly_name": "Room opening sensors (HA entities, optional)",
+      "Description": "Comma-separated list of this room's opening (door/window/anything with a binary_sensor 'open'/'closed' state) entity_ids, of ANY length. Replaces the 3 deprecated fields below - physics doesn't care whether an opening is a door or a window, each one gets its OWN independently-learned ventilation-loss coefficient by the RC thermal model's refit/tune, PLUS interaction terms for pairs that show real historical co-occurrence, so the model can learn that two specific openings being open together isn't just the sum of each alone. The FIRST entry keeps the same 'primary door' role the old 'Room door sensors' field had for live dispatch: while it reads open, this room's heating is paused and an extra ventilation-loss term is added for the current dispatch step (physics family - or the ARX model's own learned feature picks it up for a self-learning room), PLUS it boosts this room's thermal coupling to any declared neighbor room(s). Every OTHER entry stays refit/tune-diagnostic-only, same as 'Room door sensors 2' below - it improves historical accuracy and gives insight into which combination matters most, but doesn't feed live dispatch or MPC forecasts (opening state is never forecast for the future horizon, by design) beyond the pause-heating effect, which DOES consider every configured entry (any one being open pauses heating). If left empty for a room, the 3 legacy fields below are used instead (concatenated door, then door 2, then window) - a one-time, in-memory-only migration, no config file rewrite needed. A per-room Kalman filter always runs alongside any of this, inferring 'probably open' purely from thermal behaviour when NO entity here is configured - never overridden by a real sensor, only ever agreed with or supplemented.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_window_sensors": {
+      "friendly_name": "Room window sensors (HA entities, optional, deprecated)",
+      "Description": "Deprecated - replaced by 'Room opening sensors' above. Still read for one-time automatic migration whenever 'Room opening sensors' is left empty for a room (concatenated after the 2 door fields below). Optional HA binary_sensor entity_id for this room's window open/closed state (one entity per room). While reported open, this room's heating is paused and an extra ventilation-loss term is added for the current dispatch step (physics family), or the ARX model's own learned opening-loss feature picks it up (self-learning room) - both are inert (no effect) when left unset. A live 'window is open' signal can't be forecast, so this only ever affects the current/near-term step, never future ones. Leaving this unset does NOT disable detection entirely: a per-room Kalman filter always runs alongside it, inferring 'probably open' purely from the room's own thermal behaviour (predicted vs. observed temperature) - a real sensor here is never overridden, only ever agreed with or supplemented.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_door_sensors": {
+      "friendly_name": "Room door sensors (HA entities, optional, deprecated)",
+      "Description": "Deprecated - replaced by 'Room opening sensors' above (becomes that field's first/primary entry during migration). Still read for one-time automatic migration whenever 'Room opening sensors' is left empty for a room. Optional HA binary_sensor entity_id for this room's door open/closed state (one entity per room). Gets the exact same pause-heating/extra-ventilation-loss treatment as 'Room window sensors' above, PLUS - while open - boosts this room's thermal coupling to any declared neighbor room(s) ('Coupled neighbor rooms'/self-learning's own learned coupling); simply has no coupling effect when no neighbors are declared. Both effects are inert when left unset. Same current-step-only limitation as the window sensor above. The always-on Kalman fallback described there also applies here for the pause/ventilation-loss effect (never for the neighbor-coupling boost, which stays sensor-only) - see 'Room window sensors' above.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_door_sensors_2": {
+      "friendly_name": "Room door sensors 2 (HA entities, optional, deprecated)",
+      "Description": "Deprecated - replaced by 'Room opening sensors' above. Still read for one-time automatic migration whenever 'Room opening sensors' is left empty for a room (concatenated after 'Room door sensors', before 'Room window sensors'). Optional second door-like opening sensor for this room (e.g. a sliding patio door alongside the room's primary door sensor) - one entity per room. Used by the RC thermal model's refit/tune ONLY: it gets its own ventilation-loss coefficient PLUS interaction terms with the primary door and window sensors, so the model can learn that two specific openings being open together isn't just the sum of each alone. This slot improves refit/tune's own historical accuracy and gives insight into which combination matters most - unlike 'Room door sensors' above, it does NOT feed the live pause-heating/neighbor-coupling dispatch effects, and it has no effect on live MPC forecasts either way (door/window state is never forecast for the future horizon, by design).",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_opening_infer_additional": {
+      "friendly_name": "Room: infer additional un-sensored openings",
+      "Description": "For a room that already has a real window or door sensor (above) but ALSO has other openings without one (e.g. a second door with no sensor) - infers the missing coverage from this room's own thermal residuals, purely as an ADDITION on top of the real sensor reading, never a replacement: a real 'open' reading is never weakened or overridden, this only ever adds newly-inferred open periods during times the real sensor(s) report closed. Reuses the same retroactive relabeling machinery as the fully sensorless case - requires 'Enable retroactive opening-open relabeling' (below) to also be on to have any effect, and only makes sense for a room that already has a window and/or door sensor configured (a room with neither is already fully covered by the existing sensorless inference path). Leave off (default) for a room whose configured sensor(s) already cover every opening.",
+      "input": "array.boolean",
+      "default_value": false
+    },
+    "heatpump_room_opening_confirm_ready_sensor": {
+      "friendly_name": "Room opening confirmation: ready input_boolean (HA entity, optional)",
+      "Description": "Only used when 'Enable retroactive opening-open relabeling' AND 'Enable opening-confirmation questions' are both on, and this room has NEITHER a window NOR a door sensor configured above. A per-room Home Assistant input_boolean you flip to 'on' once you've set 'Room opening confirmation: answer input_boolean' (below) to your answer - the paired sensor.room_opening_confirmation_<room> question sensor explains exactly what's being asked and when. Mirrors the mechanism of the existing manual-load ready/confirm sensors, applied to opening confirmations instead.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_opening_confirm_answer_sensor": {
+      "friendly_name": "Room opening confirmation: answer input_boolean (HA entity, optional)",
+      "Description": "Only used together with 'Room opening confirmation: ready input_boolean' above. A per-room Home Assistant input_boolean holding your answer to the most recent opening-confirmation question for this room: on = yes, it really was open; off = no, it was closed. Read once the paired ready sensor is set to on.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_min_temperature": {
+      "friendly_name": "Room minimum temperature",
+      "Description": "Per-room minimum comfort temperature used as a hard thermal_battery constraint. Keep room order aligned with room names.",
+      "input": "array.float",
+      "default_value": 18.0,
+      "unit": "°C"
+    },
+    "heatpump_room_max_temperature": {
+      "friendly_name": "Room maximum temperature",
+      "Description": "Per-room maximum comfort temperature used as a hard thermal_battery constraint. Keep room order aligned with room names.",
+      "input": "array.float",
+      "default_value": 24.0,
+      "unit": "°C"
+    },
+    "heatpump_room_target_temperature": {
+      "friendly_name": "Room target temperature",
+      "Description": "Per-room fallback target temperature, used when no thermal comfort schedule band is configured for a timestep.",
+      "input": "array.float",
+      "default_value": 21.0,
+      "unit": "°C"
+    },
+    "heatpump_room_nominal_power": {
+      "friendly_name": "Room nominal power",
+      "Description": "Per-room nominal heating power used by the thermal_battery model for this room's deferrable load.",
+      "input": "array.float",
+      "default_value": 1500.0,
+      "unit": "W"
+    },
+    "heatpump_room_supply_temperature": {
+      "friendly_name": "Room supply temperature",
+      "Description": "Per-room heating supply/flow temperature used to estimate the heat pump COP for this room's deferrable load. Ignored when 'Room supply temperature control' (below) is weather_curve for this room.",
+      "input": "array.float",
+      "default_value": 35.0,
+      "unit": "°C"
+    },
+    "heatpump_room_volume": {
+      "friendly_name": "Room air volume",
+      "Description": "Per-room air volume used by the thermal_battery model to convert heat input into a temperature change.",
+      "input": "array.float",
+      "default_value": 15.0,
+      "unit": "m³"
+    },
+    "heatpump_room_shared_group": {
+      "friendly_name": "Room shared heat pump group",
+      "Description": "Per-room group id (0 = none) for rooms sharing one physical heat pump. Rooms with the same non-zero group id jointly cannot exceed their shared unit's own nominal power (see 'Room heat pump unit' and 'Heat Pump Units').",
+      "input": "array.int",
+      "default_value": 0
+    },
+    "heatpump_room_unit": {
+      "friendly_name": "Room heat pump unit",
+      "Description": "Which physical heat pump unit (see 'Heat Pump Units') serves this room - index into that list, 0 = the first/only unit. Determines which unit's nominal power, control strategy and weather curve apply to this room's dispatch.",
+      "input": "array.int",
+      "default_value": 0
+    },
+    "heatpump_room_coupled_neighbors": {
+      "friendly_name": "Coupled neighbor rooms",
+      "Description": "Per-room comma-separated list of 0-based room indices this room exchanges heat with through a shared wall/floor (e.g. '0,2'). Positionally aligned with 'Coupling conductance' below - the first conductance entry applies to the first neighbor index, etc. Leave empty for no coupling. Independent of 'Room shared heat pump group' above - that caps shared electrical power, this models actual heat flow between rooms and affects real dispatch decisions.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_coupling_conductance": {
+      "friendly_name": "Coupling conductance (kW/K)",
+      "Description": "Per-room comma-separated list of wall/floor conductance values (kW per °C of temperature difference), one per entry in 'Coupled neighbor rooms' above, same order. Higher means more heat crosses per degree of difference between the two rooms.",
+      "input": "array.string",
+      "default_value": "",
+      "unit": "kW/K"
+    },
+    "heatpump_room_u_value": {
+      "friendly_name": "Envelope U-value (W/m²K)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room overall heat-transfer coefficient of the building envelope - higher means more heat loss per degree of indoor/outdoor difference.",
+      "input": "array.float",
+      "default_value": 0.5,
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_envelope_area": {
+      "friendly_name": "Envelope area (m²)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room total external surface area (walls/roof/floor exposed to outside) the U-value applies to. Must be non-zero for the physics model to produce any heat-loss demand.",
+      "input": "array.float",
+      "default_value": 40.0,
+      "unit": "m²",
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_ventilation_rate": {
+      "friendly_name": "Ventilation rate (ACH)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room air changes per hour, used to estimate ventilation heat loss.",
+      "input": "array.float",
+      "default_value": 0.5,
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_window_area": {
+      "friendly_name": "Window area (m²)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room total window area used for solar gain estimation. Set to 0 to disable solar gain contribution for that room.",
+      "input": "array.float",
+      "default_value": 0.0,
+      "unit": "m²",
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_shgc": {
+      "friendly_name": "Solar Heat Gain Coefficient (SHGC)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room window solar heat gain coefficient (0-1). Typical double glazing range: 0.4-0.6.",
+      "input": "array.float",
+      "default_value": 0.6,
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_facade_azimuth_deg": {
+      "friendly_name": "Main window/facade azimuth in degrees (optional)",
+      "Description": "Compass direction this room's main heat-gaining window/facade faces, in degrees (0=north, 90=east, 180=south, 270=west), used by the RC model to project solar irradiance onto that facade. Leave empty to let rc-model-refit fit this freely from this room's own data. Filling in a known/estimated value does NOT lock it - it becomes a strong starting point/anchor that the fit is regularised toward (much harder to drift away from than an unconfigured value), but real, sustained data can still move it if your estimate turns out to be off.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade_tilt_deg": {
+      "friendly_name": "Main window/facade tilt in degrees (optional)",
+      "Description": "Tilt of this room's main heat-gaining window/facade from horizontal, in degrees (0=flat/skylight, 90=vertical wall/window), used by the RC model to project solar irradiance onto that facade. Leave empty to let rc-model-refit fit this freely from this room's own data. Filling in a known/estimated value does NOT lock it - same strong-anchor-not-hard-lock behavior as 'Main window/facade azimuth' above.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade2_azimuth_deg": {
+      "friendly_name": "Second window/facade azimuth in degrees (optional)",
+      "Description": "Compass direction of a SECOND heat-gaining window/facade in this room that faces a different way than the main one above (e.g. a dakraam/skylight or a second window in the same room), in degrees (0=north, 90=east, 180=south, 270=west). Only used when 'Second facade weight' below is nonzero. Leave empty to let rc-model-refit fit this freely from this room's own data - filling in a known/estimated value makes it a strong starting anchor rather than a hard lock (same behavior as 'Main window/facade azimuth').",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade2_tilt_deg": {
+      "friendly_name": "Second window/facade tilt in degrees (optional)",
+      "Description": "Tilt of this room's second window/facade from horizontal, in degrees (0=flat/skylight, 90=vertical wall/window). Only used when 'Second facade weight' below is nonzero. Leave empty to let rc-model-refit fit this freely from this room's own data - filling in a known/estimated value makes it a strong starting anchor rather than a hard lock.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade2_weight": {
+      "friendly_name": "Second facade weight (optional)",
+      "Description": "How much this room's second window/facade above contributes to solar gain, relative to its main facade (e.g. 0.5 if it's roughly half the window area of the main facade). This is always a value YOU set, never fitted - the model can't tell relative window area apart from a temperature signal alone. Leave empty/0 to disable this room's second facade entirely (the default - single-facade behavior, unchanged).",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade3_azimuth_deg": {
+      "friendly_name": "Third window/facade azimuth in degrees (optional)",
+      "Description": "Compass direction of a THIRD heat-gaining window/facade in this room, same role as the second facade's azimuth above (e.g. a window facing yet another direction, in the same room). Only used when 'Third facade weight' below is nonzero. Leave empty to let rc-model-refit fit this freely from this room's own data - filling in a known/estimated value makes it a strong starting anchor rather than a hard lock.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade3_tilt_deg": {
+      "friendly_name": "Third window/facade tilt in degrees (optional)",
+      "Description": "Tilt of this room's third window/facade from horizontal, in degrees (0=flat/skylight, 90=vertical wall/window). Only used when 'Third facade weight' below is nonzero. Leave empty to let rc-model-refit fit this freely from this room's own data - filling in a known/estimated value makes it a strong starting anchor rather than a hard lock.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_facade3_weight": {
+      "friendly_name": "Third facade weight (optional)",
+      "Description": "How much this room's third window/facade above contributes to solar gain, relative to its main facade - same role as 'Second facade weight' above, always a value YOU set, never fitted. Leave empty/0 to disable this room's third facade entirely (the default).",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "heatpump_room_internal_gains_factor": {
+      "friendly_name": "Internal heat gains (W)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room constant internal heat gains from occupants and appliances.",
+      "input": "array.float",
+      "default_value": 0.0,
+      "unit": "W",
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_thermal_inertia_time_constant": {
+      "friendly_name": "Thermal inertia time constant (h)",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room time constant (hours) describing how fast the room cools when the heat pump is off. Higher values indicate better insulation/more thermal mass.",
+      "input": "array.float",
+      "default_value": 2.0,
+      "unit": "h",
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    },
+    "heatpump_room_carnot_efficiency": {
+      "friendly_name": "Carnot efficiency factor",
+      "Description": "Only used when 'Thermal model family' (Heat Pump tab) is physics. Per-room fraction of the theoretical Carnot COP the heat pump actually achieves - used together with supply/outdoor temperature to compute a real per-timestep COP, replacing a single fixed nominal COP.",
+      "input": "array.float",
+      "default_value": 0.4,
+      "requires": {
+        "heatpump_model_family": "physics"
+      }
+    }
+  },
+  "Boiler": {
+    "set_use_boiler": {
+      "friendly_name": "Enable boiler",
+      "Description": "Enable boiler or thermal tank optimization.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "number_of_boilers": {
+      "friendly_name": "Number of boilers",
+      "Description": "Number of DHW storage systems to optimize.",
+      "input": "int",
+      "default_value": 1
+    },
+    "boiler_names": {
+      "friendly_name": "Boiler names",
+      "Description": "Boiler labels for diagnostics and logs.",
+      "input": "array.string",
+      "default_value": "boiler_1"
+    },
+    "boiler_phase": {
+      "friendly_name": "Electrical phase",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. Which physical phase(s) this boiler's electrical draw is wired to - a fixed property of your home's wiring. Ignored for a resistive/hpboiler/hp_tank_zone boiler whose electrical draw is non-electric (e.g. gas) at the whole-house level. A single value (L1/L2/L3), or a '+'-joined combination (e.g. 'L1+L2', 'L1+L2+L3') for a boiler element/compressor wired across more than one phase - its power is then assumed evenly split across the named phases rather than counted on just one. Leave blank ('') to leave this boiler out of the per-phase power cap entirely (the default).",
+      "input": "array.select",
+      "select_options": [
+        "",
+        "L1",
+        "L2",
+        "L3",
+        "L1+L2",
+        "L1+L3",
+        "L2+L3",
+        "L1+L2+L3"
+      ],
+      "default_value": ""
+    },
+    "boiler_type": {
+      "friendly_name": "Boiler type",
+      "Description": "resistive (flat COP=1.0), hpboiler (standalone heat-pump water heater, its own fixed carnot_efficiency), or hp_tank_zone (DHW heated through the same physical unit as a space-heating load - set 'Coupled space-heating load index' below to have it use that load's actual carnot_efficiency instead of its own, since it's the same real-world equipment).",
+      "input": "array.select",
+      "select_options": [
+        "resistive",
+        "hpboiler",
+        "hp_tank_zone"
+      ],
+      "default_value": "resistive"
+    },
+    "boiler_temp_sensor": {
+      "friendly_name": "Boiler temperature sensor (HA entity)",
+      "Description": "Home Assistant sensor entity_id for current boiler water temperature.",
+      "input": "string",
+      "default_value": ""
+    },
+    "boiler_target_temp_sensor": {
+      "friendly_name": "Boiler target temperature sensor (HA entity)",
+      "Description": "Home Assistant sensor entity_id for boiler target temperature.",
+      "input": "string",
+      "default_value": ""
+    },
+    "boiler_nominal_power": {
+      "friendly_name": "Boiler nominal electrical power (W)",
+      "Description": "Nominal electrical power per boiler.",
+      "input": "array.float",
+      "default_value": 2000.0
+    },
+    "boiler_volume_l": {
+      "friendly_name": "Boiler volume (L)",
+      "Description": "Water volume per boiler in liters.",
+      "input": "array.float",
+      "default_value": 180.0
+    },
+    "boiler_supply_temperature": {
+      "friendly_name": "Boiler supply temperature (C)",
+      "Description": "Supply temperature used to estimate COP for heat-pump based boiler types.",
+      "input": "array.float",
+      "default_value": 55.0
+    },
+    "boiler_start_temperature": {
+      "friendly_name": "Boiler start temperature (C)",
+      "Description": "Initial tank temperature at optimization start.",
+      "input": "array.float",
+      "default_value": 50.0
+    },
+    "boiler_target_temperature": {
+      "friendly_name": "Boiler target temperature (C)",
+      "Description": "Nominal DHW target temperature.",
+      "input": "array.float",
+      "default_value": 52.0
+    },
+    "boiler_power_sensor": {
+      "friendly_name": "Boiler power sensor (HA entity)",
+      "Description": "Home Assistant sensor entity_id for current boiler electrical power in watts.",
+      "input": "string",
+      "default_value": ""
+    },
+    "boiler_min_temperature": {
+      "friendly_name": "Minimum boiler temperature (C)",
+      "Description": "Lower bound for boiler water temperature.",
+      "input": "array.float",
+      "default_value": 45.0
+    },
+    "boiler_loss_factor": {
+      "friendly_name": "Boiler loss factor",
+      "Description": "Thermal loss factor per timestep for the tank model.",
+      "input": "array.float",
+      "default_value": 0.02
+    },
+    "boiler_dhw_draw_kwh_forecast": {
+      "friendly_name": "DHW draw forecast (kWh per step)",
+      "Description": "CSV or JSON list per boiler defining hot-water draw profile in kWh per timestep.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "boiler_legionella_interval_days": {
+      "friendly_name": "Legionella interval (days)",
+      "Description": "Maximum days between anti-legionella cycles.",
+      "input": "array.int",
+      "default_value": 7
+    },
+    "boiler_legionella_target_temp": {
+      "friendly_name": "Legionella target temperature (C)",
+      "Description": "Temperature target for anti-legionella cycle.",
+      "input": "array.float",
+      "default_value": 60.0
+    },
+    "boiler_legionella_hold_hours": {
+      "friendly_name": "Legionella hold duration (h)",
+      "Description": "Minimum duration to stay above legionella target temperature.",
+      "input": "array.float",
+      "default_value": 0.5
+    },
+    "boiler_legionella_last_run_iso": {
+      "friendly_name": "Last legionella cycle (ISO datetime)",
+      "Description": "Last successful anti-legionella timestamp in ISO-8601 format.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "boiler_legionella_force_resistive": {
+      "friendly_name": "Force resistive during legionella",
+      "Description": "When true, forces resistive behavior on due legionella cycles even for HP-based boiler types.",
+      "input": "array.boolean",
+      "default_value": true
+    },
+    "boiler_coupled_heatpump_load_index": {
+      "friendly_name": "Coupled space-heating load index",
+      "Description": "For hp_tank_zone: index of the coupled space-heating deferrable load (e.g. a room or the whole-house heat pump dispatch load). -1 disables coupling. When set, the boiler's COP is computed from that load's own carnot_efficiency instead of a flat placeholder - same physical heat pump, so the same real-world efficiency factor applies - while the boiler keeps its own (typically higher) DHW supply temperature.",
+      "input": "array.int",
+      "default_value": -1
+    },
+    "boiler_hp_shared_max_power": {
+      "friendly_name": "Shared HP max electrical power (W)",
+      "Description": "For hp_tank_zone: shared electrical power cap for boiler + coupled heatpump load.",
+      "input": "array.float",
+      "default_value": 0.0
+    },
+    "boiler_uncertainty_margin_kwh": {
+      "friendly_name": "Uncertainty margin (kWh)",
+      "Description": "Phase-3 hedge margin added to comfort reserves against DHW uncertainty.",
+      "input": "array.float",
+      "default_value": 0.0
+    },
+    "boiler_max_temperature": {
+      "friendly_name": "Maximum boiler temperature (C)",
+      "Description": "Upper bound for boiler water temperature.",
+      "input": "array.float",
+      "default_value": 60.0
+    }
+  },
+  "EV Charging": {
+    "set_use_ev_charger": {
+      "friendly_name": "Enable EV charging",
+      "Description": "Enable EV charging settings in the configuration UI.",
+      "input": "boolean",
+      "default_value": false
+    },
+    "number_of_ev_chargers": {
+      "friendly_name": "Number of charge points",
+      "Description": "Number of EV charge points to configure.",
+      "input": "int",
+      "default_value": 1
+    },
+    "ev_charger_names": {
+      "friendly_name": "Charge point names",
+      "Description": "Name for each EV charge point tab.",
+      "input": "array.string",
+      "default_value": "ev_1"
+    },
+    "ev_phase_mode": {
+      "friendly_name": "Phase setting",
+      "Description": "Select 1-phase, 3-phase, or auto 1/3 phase operation.",
+      "input": "array.select",
+      "select_options": [
+        "1_phase",
+        "3_phase",
+        "auto_1_or_3_phase"
+      ],
+      "default_value": "auto_1_or_3_phase"
+    },
+    "ev_charger_phase": {
+      "friendly_name": "Electrical phase (1-phase fallback)",
+      "Description": "Only used when number_of_phases (System) is 2 or 3. Which physical phase this charger draws from when it falls back to its lowest charging mode - fixed by the charger's own wiring, not something EMHASS or ev_phase_mode controls. A single value (L1/L2/L3) is the conservative choice for a charger with a single-phase fallback: when it actually runs multi-phase, its real draw on this one phase is lower than assumed, so the safety cap is never violated, only occasionally more cautious than strictly necessary. Only use a '+'-joined combination (e.g. 'L1+L2', 'L1+L2+L3') if this charger has NO lower-phase fallback at all (a fixed multi-phase-only unit) - its power is then assumed evenly split across the named phases, which is not conservative for a charger that can still drop to fewer phases. Leave blank ('') to leave this charger out of the per-phase cap entirely (the default).",
+      "input": "array.select",
+      "select_options": [
+        "",
+        "L1",
+        "L2",
+        "L3",
+        "L1+L2",
+        "L1+L3",
+        "L2+L3",
+        "L1+L2+L3"
+      ],
+      "default_value": ""
+    },
+    "ev_charge_mode_service": {
+      "friendly_name": "Charge mode select entity",
+      "Description": "Home Assistant select entity_id used to set charger mode (for example: select.charge_mode or select.myenergi_zappi_charge_mode). EMHASS never calls this itself - it is for your own Home Assistant automation to read.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "ev_phase_select_entity": {
+      "friendly_name": "Phase selection select entity",
+      "Description": "Home Assistant select entity_id used to switch charger phase mode when auto 1/3 phase is enabled (for example: select.phase_selection or select.myenergi_zappi_phase_setting). EMHASS never calls this itself - it is for your own Home Assistant automation to read.",
+      "input": "array.string",
+      "default_value": ""
+    },
+    "ev_charge_mode_stopped_value": {
+      "friendly_name": "Mode value for Stopped",
+      "Description": "Required value sent to the charger integration for Stopped mode.",
+      "input": "array.string",
+      "default_value": "Stopped"
+    },
+    "ev_charge_mode_fast_value": {
+      "friendly_name": "Mode value for Fast (optional)",
+      "Description": "Optional value sent to the charger integration for Fast mode.",
+      "input": "array.string",
+      "default_value": "Fast"
+    },
+    "ev_charge_mode_eco_value": {
+      "friendly_name": "Mode value for Eco (optional)",
+      "Description": "Optional value sent to the charger integration for Eco mode.",
+      "input": "array.string",
+      "default_value": "Eco"
+    },
+    "ev_charge_mode_ecoplus_value": {
+      "friendly_name": "Mode value for Eco+ (optional)",
+      "Description": "Optional value sent to the charger integration for Eco+ mode.",
+      "input": "array.string",
+      "default_value": "Eco+"
+    },
+    "ev_charge_mode_variable_value": {
+      "friendly_name": "Mode value for Variable (optional)",
+      "Description": "Optional value sent to the charger integration for Variable mode.",
+      "input": "array.string",
+      "default_value": "Variable"
+    },
+    "ev_phase_select_value_1_phase": {
+      "friendly_name": "Phase select value for 1 phase",
+      "Description": "Value to write to the phase selection select entity for 1-phase charging (for example: 1_phase).",
+      "input": "array.string",
+      "default_value": "1_phase"
+    },
+    "ev_phase_select_value_3_phase": {
+      "friendly_name": "Phase select value for 3 phases",
+      "Description": "Value to write to the phase selection select entity for 3-phase charging (for example: 3_phase).",
+      "input": "array.string",
+      "default_value": "3_phase"
+    },
+    "ev_phase_select_value_auto": {
+      "friendly_name": "Phase select value for automatic",
+      "Description": "Value to write to the phase selection select entity for automatic phase switching (for example: automatic).",
+      "input": "array.string",
+      "default_value": "automatic"
+    },
+    "ev_charge_power_min_1_phase": {
+      "friendly_name": "Minimum charging power 1 phase (W)",
+      "Description": "Minimum charging power for 1-phase operation.",
+      "input": "array.int",
+      "default_value": 1380
+    },
+    "ev_charge_power_max_1_phase": {
+      "friendly_name": "Maximum charging power 1 phase (W)",
+      "Description": "Maximum charging power for 1-phase operation.",
+      "input": "array.int",
+      "default_value": 3680
+    },
+    "ev_charge_power_min_3_phase": {
+      "friendly_name": "Minimum charging power 3 phases (W)",
+      "Description": "Minimum charging power for 3-phase operation.",
+      "input": "array.int",
+      "default_value": 4140
+    },
+    "ev_charge_power_max_3_phase": {
+      "friendly_name": "Maximum charging power 3 phases (W)",
+      "Description": "Maximum charging power for 3-phase operation.",
+      "input": "array.int",
+      "default_value": 11000
     }
   }
 }

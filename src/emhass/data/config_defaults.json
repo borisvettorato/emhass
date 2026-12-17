@@ -31,7 +31,10 @@
   "sensor_power_battery": "sensor.power_battery",
   "sensor_battery_state_of_charge": "sensor.battery_state_of_charge",
   "sensor_power_load_no_var_loads": "sensor.power_load_no_var_loads",
-  "sensor_replace_zero": ["sensor.power_photovoltaics", "sensor.p_pv_forecast"],
+  "sensor_replace_zero": [
+    "sensor.power_photovoltaics",
+    "sensor.p_pv_forecast"
+  ],
   "sensor_linear_interp": [
     "sensor.power_photovoltaics",
     "sensor.power_load_no_var_loads"
@@ -56,12 +59,27 @@
   "load_negative": false,
   "set_zero_min": true,
   "number_of_deferrable_loads": 2,
-  "nominal_power_of_deferrable_loads": [3000.0, 750.0],
-  "minimum_power_of_deferrable_loads": [0.0, 0.0],
-  "cost_forecast_per_deferrable_load": [null, null],
+  "nominal_power_of_deferrable_loads": [
+    3000.0,
+    750.0
+  ],
+  "minimum_power_of_deferrable_loads": [
+    0.0,
+    0.0
+  ],
+  "cost_forecast_per_deferrable_load": [
+    null,
+    null
+  ],
   "heat_topology": null,
-  "is_electric_load": [true, true],
-  "operating_hours_of_each_deferrable_load": [4, 0],
+  "is_electric_load": [
+    true,
+    true
+  ],
+  "operating_hours_of_each_deferrable_load": [
+    4,
+    0
+  ],
   "weather_forecast_method": "open-meteo",
   "weather_forecast_pv_quantile_bias": 0.0,
   "open_meteo_cache_max_age": 30,
@@ -76,8 +94,14 @@
   "publish_deferrable_load_states": false,
   "delta_forecast_daily": 1,
   "load_cost_forecast_method": "hp_hc_periods",
-  "start_timesteps_of_each_deferrable_load": [0, 0],
-  "end_timesteps_of_each_deferrable_load": [0, 0],
+  "start_timesteps_of_each_deferrable_load": [
+    0,
+    0
+  ],
+  "end_timesteps_of_each_deferrable_load": [
+    0,
+    0
+  ],
   "load_peak_hour_periods": {
     "period_hp_1": [
       {
@@ -96,13 +120,34 @@
       }
     ]
   },
-  "treat_deferrable_load_as_semi_cont": [true, true],
-  "set_deferrable_load_single_constant": [false, false],
-  "set_deferrable_startup_penalty": [0.0, 0.0],
-  "deferrable_load_max_cost": [0.0, 0.0],
-  "set_deferrable_max_startups": [0, 0],
-  "def_minimum_on_time": [0, 0],
-  "def_minimum_off_time": [0, 0],
+  "treat_deferrable_load_as_semi_cont": [
+    true,
+    true
+  ],
+  "set_deferrable_load_single_constant": [
+    false,
+    false
+  ],
+  "set_deferrable_startup_penalty": [
+    0.0,
+    0.0
+  ],
+  "deferrable_load_max_cost": [
+    0.0,
+    0.0
+  ],
+  "set_deferrable_max_startups": [
+    0,
+    0
+  ],
+  "def_minimum_on_time": [
+    0,
+    0
+  ],
+  "def_minimum_off_time": [
+    0,
+    0
+  ],
   "deferrable_load_groups": [],
   "tariff_schedule_time_zone": "",
   "load_peak_hours_cost": 0.1907,
@@ -111,6 +156,19 @@
   "photovoltaic_production_sell_price": 0.1419,
   "maximum_power_from_grid": 9000,
   "maximum_power_to_grid": 9000,
+  "number_of_phases": 1,
+  "maximum_power_from_grid_per_phase": 4000,
+  "maximum_power_to_grid_per_phase": 4000,
+  "battery_phase": "",
+  "load_phase": [
+    ""
+  ],
+  "sensor_power_load_phase": [
+    ""
+  ],
+  "sensor_power_photovoltaics_phase": [
+    ""
+  ],
   "set_use_pv": false,
   "set_use_adjusted_pv": false,
   "adjusted_pv_regression_model": "LassoRegression",
@@ -125,10 +183,18 @@
   "pv_inverter_model": [
     "Fronius_International_GmbH__Fronius_Primo_5_0_1_208_240__240V_"
   ],
-  "surface_tilt": [30],
-  "surface_azimuth": [205],
-  "modules_per_string": [16],
-  "strings_per_inverter": [1],
+  "surface_tilt": [
+    30
+  ],
+  "surface_azimuth": [
+    205
+  ],
+  "modules_per_string": [
+    16
+  ],
+  "strings_per_inverter": [
+    1
+  ],
   "inverter_is_hybrid": false,
   "inverter_ac_output_max": 5000,
   "inverter_ac_input_max": 5000,
@@ -155,11 +221,370 @@
   "battery_target_state_of_charge": 0.6,
   "battery_stress_cost": 0.0,
   "battery_stress_segments": 10,
-  "battery_soc_deficit_threshold": 0.40,
+  "battery_soc_deficit_threshold": 0.4,
   "battery_soc_deficit_cost": 0.0,
-  "battery_soc_surplus_threshold": 0.90,
+  "battery_soc_surplus_threshold": 0.9,
   "battery_soc_surplus_cost": 0.0,
   "battery_soc_final_reward_factor": 0.0,
   "capacity_cost_per_kw": 0.0,
-  "capacity_charge_interval_timesteps": 1
+  "capacity_charge_interval_timesteps": 1,
+  "heatpump_building_mass_class": "",
+  "heatpump_can_cool": false,
+  "heatpump_config_mode": "room_list",
+  "heatpump_dispatch_control_entity": "",
+  "heatpump_dispatch_max_temperature": 22.0,
+  "heatpump_dispatch_min_temperature": 18.0,
+  "heatpump_dispatch_model": "none",
+  "heatpump_dispatch_nominal_power": 3000.0,
+  "heatpump_dispatch_supply_temperature": 35.0,
+  "heatpump_dispatch_target_temperature": 20.0,
+  "heatpump_dispatch_volume": 20.0,
+  "heatpump_duty_sensor": "",
+  "heatpump_emitter_type": "",
+  "heatpump_flow_temp_sensor": "",
+  "heatpump_gas_meter_sensor": "",
+  "heatpump_is_hybrid": false,
+  "heatpump_max_deviation": 10.0,
+  "heatpump_model_family": "simple",
+  "heatpump_multi_room_enabled": false,
+  "heatpump_number_of_rooms": 1,
+  "heatpump_number_of_units": 1,
+  "heatpump_outdoor_temp_sensor": "",
+  "heatpump_power_sensor": "",
+  "heatpump_refit_blind_relabel_iterations": 3,
+  "heatpump_refit_max_electric_mae_w": 150.0,
+  "heatpump_refit_max_gas_mae_m3": 0.02,
+  "heatpump_refit_opening_relabel_iterations": 2,
+  "heatpump_refit_window_days": 180,
+  "heatpump_room_blind_infer_additional": [
+    false
+  ],
+  "heatpump_room_blind_sensors": [
+    ""
+  ],
+  "heatpump_room_blind_type": [
+    "none"
+  ],
+  "heatpump_room_carnot_efficiency": [
+    0.4
+  ],
+  "heatpump_room_coupled_neighbors": [
+    ""
+  ],
+  "heatpump_room_coupling_conductance": [
+    ""
+  ],
+  "heatpump_room_door_sensors": [
+    ""
+  ],
+  "heatpump_room_door_sensors_2": [
+    ""
+  ],
+  "heatpump_room_envelope_area": [
+    40.0
+  ],
+  "heatpump_room_facade2_azimuth_deg": [
+    ""
+  ],
+  "heatpump_room_facade2_tilt_deg": [
+    ""
+  ],
+  "heatpump_room_facade2_weight": [
+    ""
+  ],
+  "heatpump_room_facade3_azimuth_deg": [
+    ""
+  ],
+  "heatpump_room_facade3_tilt_deg": [
+    ""
+  ],
+  "heatpump_room_facade3_weight": [
+    ""
+  ],
+  "heatpump_room_facade_azimuth_deg": [
+    ""
+  ],
+  "heatpump_room_facade_tilt_deg": [
+    ""
+  ],
+  "heatpump_room_internal_gains_factor": [
+    0.0
+  ],
+  "heatpump_room_max_temperature": [
+    24.0
+  ],
+  "heatpump_room_min_temperature": [
+    18.0
+  ],
+  "heatpump_room_names": [
+    "room_1"
+  ],
+  "heatpump_room_nominal_power": [
+    1500.0
+  ],
+  "heatpump_room_opening_confirm_answer_sensor": [
+    ""
+  ],
+  "heatpump_room_opening_confirm_ready_sensor": [
+    ""
+  ],
+  "heatpump_room_opening_infer_additional": [
+    false
+  ],
+  "heatpump_room_opening_sensors": [
+    ""
+  ],
+  "heatpump_room_phase": [
+    ""
+  ],
+  "heatpump_room_shared_group": [
+    0
+  ],
+  "heatpump_room_shgc": [
+    0.6
+  ],
+  "heatpump_room_supply_temperature": [
+    35.0
+  ],
+  "heatpump_room_target_temperature": [
+    21.0
+  ],
+  "heatpump_room_temp_sensors": [
+    ""
+  ],
+  "heatpump_room_thermal_inertia_time_constant": [
+    2.0
+  ],
+  "heatpump_room_u_value": [
+    0.5
+  ],
+  "heatpump_room_unit": [
+    0
+  ],
+  "heatpump_room_valve_mode": [
+    "modulating"
+  ],
+  "heatpump_room_valve_sensors": [
+    ""
+  ],
+  "heatpump_room_ventilation_rate": [
+    0.5
+  ],
+  "heatpump_room_volume": [
+    15.0
+  ],
+  "heatpump_room_window_area": [
+    0.0
+  ],
+  "heatpump_room_window_sensors": [
+    ""
+  ],
+  "heatpump_target_temp_sensor": "",
+  "heatpump_unit_control_mode": [
+    "fixed"
+  ],
+  "heatpump_unit_curve_intercept": [
+    40.0
+  ],
+  "heatpump_unit_curve_slope": [
+    -1.0
+  ],
+  "heatpump_unit_name": [
+    ""
+  ],
+  "heatpump_unit_nominal_power": [
+    3000.0
+  ],
+  "heatpump_unit_supply_temp_max": [
+    70.0
+  ],
+  "heatpump_unit_supply_temp_min": [
+    20.0
+  ],
+  "heatpump_weather_dhi_sensor": "",
+  "heatpump_weather_dni_sensor": "",
+  "heatpump_weather_ghi_sensor": "",
+  "heatpump_weather_humidity_sensor": "",
+  "heatpump_weather_use_own_sensors": true,
+  "heatpump_weather_wind_direction_sensor": "",
+  "heatpump_weather_wind_speed_sensor": "",
+  "set_use_heatpump": false,
+  "pv_horizon_learning_enabled": false,
+  "pv_horizon_refit_forgetting_factor": 0.7,
+  "pv_horizon_refit_window_days": 60,
+  "pv_inverter_group": [
+    0
+  ],
+  "sensor_power_photovoltaics_per_panel": [
+    ""
+  ],
+  "load_type": [
+    "program_based"
+  ],
+  "load_names": [
+    "load_1"
+  ],
+  "load_dispatch_mode": [
+    "hours"
+  ],
+  "load_programs": [
+    "[]"
+  ],
+  "is_manual_load": [
+    false
+  ],
+  "manual_load_enabled": false,
+  "manual_load_deadline_hour": [
+    ""
+  ],
+  "manual_load_confirm_power_sensor": [
+    ""
+  ],
+  "manual_load_program_select_sensor": [
+    ""
+  ],
+  "manual_load_ready_sensor": [
+    ""
+  ],
+  "load_washdata_enabled": [
+    false
+  ],
+  "load_washdata_device": [
+    ""
+  ],
+  "set_use_boiler": false,
+  "number_of_boilers": 1,
+  "boiler_names": [
+    "boiler_1"
+  ],
+  "boiler_phase": [
+    ""
+  ],
+  "boiler_type": [
+    "resistive"
+  ],
+  "boiler_temp_sensor": "",
+  "boiler_target_temp_sensor": "",
+  "boiler_nominal_power": [
+    2000.0
+  ],
+  "boiler_volume_l": [
+    180.0
+  ],
+  "boiler_supply_temperature": [
+    55.0
+  ],
+  "boiler_start_temperature": [
+    50.0
+  ],
+  "boiler_target_temperature": [
+    52.0
+  ],
+  "boiler_power_sensor": "",
+  "boiler_min_temperature": [
+    45.0
+  ],
+  "boiler_loss_factor": [
+    0.02
+  ],
+  "boiler_dhw_draw_kwh_forecast": [
+    ""
+  ],
+  "boiler_legionella_interval_days": [
+    7
+  ],
+  "boiler_legionella_target_temp": [
+    60.0
+  ],
+  "boiler_legionella_hold_hours": [
+    0.5
+  ],
+  "boiler_legionella_last_run_iso": [
+    ""
+  ],
+  "boiler_legionella_force_resistive": [
+    true
+  ],
+  "boiler_coupled_heatpump_load_index": [
+    -1
+  ],
+  "boiler_hp_shared_max_power": [
+    0.0
+  ],
+  "boiler_uncertainty_margin_kwh": [
+    0.0
+  ],
+  "boiler_max_temperature": [
+    60.0
+  ],
+  "set_use_ev_charger": false,
+  "number_of_ev_chargers": 1,
+  "ev_charger_names": [
+    "ev_1"
+  ],
+  "ev_phase_mode": [
+    "auto_1_or_3_phase"
+  ],
+  "ev_charger_phase": [
+    ""
+  ],
+  "ev_charge_mode_service": [
+    ""
+  ],
+  "ev_phase_select_entity": [
+    ""
+  ],
+  "ev_charge_mode_stopped_value": [
+    "Stopped"
+  ],
+  "ev_charge_mode_fast_value": [
+    "Fast"
+  ],
+  "ev_charge_mode_eco_value": [
+    "Eco"
+  ],
+  "ev_charge_mode_ecoplus_value": [
+    "Eco+"
+  ],
+  "ev_charge_mode_variable_value": [
+    "Variable"
+  ],
+  "ev_phase_select_value_1_phase": [
+    "1_phase"
+  ],
+  "ev_phase_select_value_3_phase": [
+    "3_phase"
+  ],
+  "ev_phase_select_value_auto": [
+    "automatic"
+  ],
+  "ev_charge_power_min_1_phase": [
+    1380
+  ],
+  "ev_charge_power_max_1_phase": [
+    3680
+  ],
+  "ev_charge_power_min_3_phase": [
+    4140
+  ],
+  "ev_charge_power_max_3_phase": [
+    11000
+  ],
+  "arx_model_refit_enabled": false,
+  "arx_model_refit_window_days": "",
+  "arx_model_forgetting_factor": 0.995,
+  "arx_model_ridge": 10.0,
+  "arx_model_refit_max_electric_mae_w": "",
+  "arx_model_refit_max_gas_mae_m3": "",
+  "arx_model_coupling_enabled": true,
+  "arx_model_coupling_source": "informational",
+  "arx_model_dispatch_max_cache_age_solves": 6,
+  "rc_model_refit_enabled": false,
+  "rc_model_refit_window_days": "",
+  "rc_model_refit_max_mae_c": 1.5,
+  "rc_model_refit_phase_robust_enabled": false,
+  "rc_model_refit_num_phases": 4,
+  "rc_model_refit_fit_electric_power_enabled": false,
+  "rc_model_refit_fit_gas_consumption_enabled": false,
+  "rc_model_coupling_source": "informational"
 }

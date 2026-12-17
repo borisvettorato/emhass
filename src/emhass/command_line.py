@@ -10,11 +10,14 @@ import logging
 import os
 import pathlib
 import pickle
+import re
 import threading
 import time as _time
 import traceback
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import ceil
 
 import numpy as np
 import orjson
@@ -36,6 +39,7 @@ from emhass.forecast_calibration import (
 from emhass.machine_learning_forecaster import MLForecaster
 from emhass.machine_learning_regressor import MLRegressor
 from emhass.optimization import Optimization
+from emhass.persistence import load_json_blob, save_json_blob, save_pickle_blob
 from emhass.pv_bias_calibration import compute_pv_bias_calibration
 from emhass.retrieve_hass import RetrieveHass
 from emhass.retrieve_hass import publishing as retrieve_hass_publishing
@@ -225,6 +229,11 @@ class PublishContext:
         return self.input_data_dict["plant_conf"]
 
     @property
+    def emhass_conf(self) -> dict:
+        """Access emhass_conf directly from input_data_dict (paths/settings)."""
+        return self.input_data_dict["emhass_conf"]
+
+    @property
     def fcst(self) -> Forecast:
         return self.input_data_dict["fcst"]
 
@@ -405,6 +414,7 @@ class OptimizationCache:
             "indoor_target_temperature",  # thermal_battery runtime param
             "q_input_initial",  # thermal inertia warm-start override
             "draw_off_demand",  # hot water tank daily profile (updates heating_demand param)
+            "custom_heating_demand_profile",  # boiler DHW draw forecast (updates thermal_balance param)
             # NOT listed here on purpose: prior_heat. Although it is per-run state
             # (like start_temperature), it is baked into the dead-zone constraint as
             # a raw array at build time rather than parameterized, so it is
@@ -769,6 +779,15 @@ async def _retrieve_from_hass(
             var_list.append(retrieve_hass_conf["sensor_power_photovoltaics_forecast"])
             if logger:
                 logger.debug(f"Variable list for data retrieval: {var_list}")
+    if set_type != "battery_id":
+        # Per-phase load/PV sensors (see number_of_phases/_add_phase_balance_constraints)
+        # - purely opt-in via the sensor fields themselves, no extra
+        # number_of_phases check needed here: an unconfigured (blank) entry
+        # simply contributes nothing.
+        for conf_key in ("sensor_power_load_phase", "sensor_power_photovoltaics_phase"):
+            for entity_id in retrieve_hass_conf.get(conf_key, []) or []:
+                if entity_id and entity_id not in var_list:
+                    var_list.append(entity_id)
     success = await rh.get_data(
         days_list,
         var_list,
@@ -2832,6 +2851,7 @@ async def _set_input_data_dict(
         "forecast-model-predict",
         "forecast-model-tune",
         "forecast-calibration",
+        "pv-horizon-refit",
     ]
     if set_type in actions_without_fcst_or_opt:
         fcst = None
@@ -2840,6 +2860,27 @@ async def _set_input_data_dict(
         (params.get("passed_data") or {}).pop("forecast_start", None)
         logger.debug(f"Skipping Optimization creation for action: {set_type}")
     else:
+        if optim_conf.get("pv_horizon_learning_enabled", False):
+            # A missing/never-refit profile means _apply_pv_horizon_mask
+            # (forecast.py) silently no-ops - see pv-horizon-refit's own
+            # docstring (refit_pv_horizon_model).
+            horizon_state = await load_json_blob(
+                emhass_conf, "pv_horizon_profile.json", logger, default=None
+            )
+            plant_conf["pv_horizon_profile"] = (horizon_state or {}).get("profile")
+            plant_conf["pv_horizon_partial_transmittance"] = (horizon_state or {}).get(
+                "profile_partial_transmittance"
+            )
+            plant_conf["pv_horizon_sun_path_envelope"] = (horizon_state or {}).get(
+                "sun_path_envelope"
+            )
+            plant_conf["pv_horizon_diffuse_transmission_factor"] = (horizon_state or {}).get(
+                "diffuse_transmission_factor"
+            )
+        if set_type not in actions_skip_optim_cache:
+            await _resolve_load_profiles(
+                rh, optim_conf, params.get("optim_conf", {}), retrieve_hass_conf, params, logger
+            )
         fcst = _built(
             logger,
             Forecast,
@@ -3365,7 +3406,2814 @@ def prepare_forecast_and_weather_data(
             df_input_data_dayahead["ghi"].max(),
         )
 
+    # Per-phase load/PV columns for the additive phase-balance safety
+    # constraint (see optimization.py::_add_phase_balance_constraints). This is
+    # a ratio-based split of the ALREADY-computed aggregate p_load_forecast/
+    # p_pv_forecast columns above by each phase's historical share
+    # (utils.compute_phase_power_shares), not a separate per-phase forecast
+    # pipeline - the tuned aggregate forecast itself is untouched. Only
+    # computed when number_of_phases > 1 - a pure no-op otherwise, matching
+    # every other single-phase deployment's byte-identical behavior.
+    retrieve_hass_conf = input_data_dict.get("retrieve_hass_conf", {}) or {}
+    plant_conf = input_data_dict.get("plant_conf", {}) or {}
+    n_phases = int(plant_conf.get("number_of_phases", 1) or 1)
+    if n_phases > 1:
+        phase_labels = [f"L{i + 1}" for i in range(n_phases)]
+        df_history = input_data_dict.get("df_input_data")
+        load_phase_sensors = retrieve_hass_conf.get("sensor_power_load_phase", []) or []
+        pv_phase_sensors = retrieve_hass_conf.get("sensor_power_photovoltaics_phase", []) or []
+
+        load_share = None
+        if len(load_phase_sensors) == n_phases:
+            load_share = utils.compute_phase_power_shares(df_history, load_phase_sensors, logger)
+        elif any(load_phase_sensors):
+            logger.warning(
+                "sensor_power_load_phase has %d entries but number_of_phases=%d - "
+                "ignoring it (provide exactly %d entity ids, one per phase).",
+                len(load_phase_sensors),
+                n_phases,
+                n_phases,
+            )
+        if load_share is None:
+            logger.warning(
+                "Phase balancing is on (number_of_phases=%d) but no usable per-phase "
+                "load sensors are configured - the per-phase safety constraint will "
+                "only cover phase-assigned deferrable loads/battery, not your "
+                "uncontrolled household base load; fuse-overload protection is not "
+                "guaranteed.",
+                n_phases,
+            )
+
+        pv_share = None
+        if len(pv_phase_sensors) == n_phases:
+            pv_share = utils.compute_phase_power_shares(df_history, pv_phase_sensors, logger)
+        elif any(pv_phase_sensors):
+            logger.warning(
+                "sensor_power_photovoltaics_phase has %d entries but "
+                "number_of_phases=%d - ignoring it (provide exactly %d entity ids, "
+                "one per phase).",
+                len(pv_phase_sensors),
+                n_phases,
+                n_phases,
+            )
+        if pv_share is None:
+            # PV, unlike the uncontrolled load, has a reasonable default: one
+            # central inverter usually balances its own AC output across its
+            # legs by hardware design.
+            pv_share = [1.0 / n_phases] * n_phases
+
+        for i, label in enumerate(phase_labels):
+            df_input_data_dayahead[f"p_load_phase_{label}"] = (
+                (load_share[i] if load_share is not None else 0.0)
+                * df_input_data_dayahead["p_load_forecast"]
+            )
+            df_input_data_dayahead[f"p_pv_phase_{label}"] = (
+                pv_share[i] * df_input_data_dayahead["p_pv_forecast"]
+            )
+
     return df_input_data_dayahead
+
+
+_ARX_MODEL_SENSOR_COLUMN_MAP = {
+    "heatpump_power_sensor": "electric_power",
+    "heatpump_gas_meter_sensor": "gas_consumption",
+    "heatpump_duty_sensor": "heatpump_duty",
+    "heatpump_flow_temp_sensor": "supply_temp",
+    "heatpump_outdoor_temp_sensor": "outdoor_temp",
+    "heatpump_weather_wind_speed_sensor": "wind_speed",
+    "heatpump_weather_dni_sensor": "dni",
+    "heatpump_weather_dhi_sensor": "dhi",
+}
+_ARX_MODEL_REQUIRED_SENSORS = ("heatpump_power_sensor", "heatpump_duty_sensor")
+_ARX_MODEL_MIN_ROWS = 500  # same rationale as the hybrid-heatpump-model/RC refits
+# Coarse noise floor for undeclared-pair candidate-coupling suggestions (see
+# refit_arx_model's candidate-probe pass) - well under a typical real
+# conductance (the shipped test/example values sit in the 0.05-0.6 kW/K
+# range) but high enough to filter out near-zero fit noise. A coarse
+# heuristic, not a statistical significance test - candidates are always
+# informational suggestions for a human to sanity-check, never auto-applied.
+_CANDIDATE_COUPLING_MIN_KW_PER_K = 0.02
+
+
+def _resolve_room_temp_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_temp_sensors entity_id, for every room
+    with both a non-empty name and a configured sensor (unnamed/unsensored
+    rooms are simply absent from the result, not an error)."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_sensors = retrieve_hass_conf.get("heatpump_room_temp_sensors", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_sensors[i]).strip() if i < len(room_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
+def _resolve_room_blind_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_blind_sensors entity_id, for every room
+    with both a non-empty name and a configured blind sensor. Direct sibling
+    of _resolve_room_temp_entity_map."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_blind_sensors = retrieve_hass_conf.get("heatpump_room_blind_sensors", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_blind_sensors[i]).strip() if i < len(room_blind_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
+def _resolve_room_window_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_window_sensors entity_id, for every room
+    with both a non-empty name and a configured window sensor."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_window_sensors = retrieve_hass_conf.get("heatpump_room_window_sensors", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_window_sensors[i]).strip() if i < len(room_window_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
+def _resolve_room_door_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_door_sensors entity_id, for every room
+    with both a non-empty name and a configured door sensor."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_door_sensors = retrieve_hass_conf.get("heatpump_room_door_sensors", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_door_sensors[i]).strip() if i < len(room_door_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
+def _resolve_room_door_entity_map_2(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_door_sensors_2 entity_id (a SECOND
+    door-like opening slot, e.g. a sliding patio door alongside the room's
+    primary door sensor). Direct sibling of _resolve_room_door_entity_map."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_door2_sensors = retrieve_hass_conf.get("heatpump_room_door_sensors_2", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_door2_sensors[i]).strip() if i < len(room_door2_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
+def _resolve_room_opening_entity_lists(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, list[str]]:
+    """room name -> ordered, de-duplicated list of this room's opening
+    (door/window/any binary "is this open" sensor) entity_ids, of
+    ARBITRARY length - the dynamic replacement for the 3 fixed,
+    hand-numbered slots below (heatpump_room_door_sensors/_2/
+    heatpump_room_window_sensors). heatpump_room_opening_sensors (one
+    comma-separated string per room, same convention
+    heatpump_room_coupled_neighbors already uses - see
+    _parse_room_neighbor_map) wins outright when non-empty for a room;
+    otherwise falls back to concatenating the 3 legacy fields, in that
+    order, so a never-migrated room's entities[0] is still its old
+    primary door sensor. Physics doesn't distinguish door vs. window -
+    each opening gets its own independently-learned coefficient
+    regardless (see thermal_mass_physics.OpeningChannel /
+    _build_room_opening_channel_schema)."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_opening_sensors = retrieve_hass_conf.get("heatpump_room_opening_sensors", []) or []
+    door_map = _resolve_room_door_entity_map(optim_conf, retrieve_hass_conf)
+    door2_map = _resolve_room_door_entity_map_2(optim_conf, retrieve_hass_conf)
+    window_map = _resolve_room_window_entity_map(optim_conf, retrieve_hass_conf)
+    entity_lists: dict[str, list[str]] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        if not name:
+            continue
+        raw = str(room_opening_sensors[i]).strip() if i < len(room_opening_sensors) else ""
+        entities: list[str] = []
+        if raw:
+            for part in raw.split(","):
+                part = part.strip()
+                if part and part not in entities:
+                    entities.append(part)
+        else:
+            for legacy_map in (door_map, door2_map, window_map):
+                entity_id = legacy_map.get(name)
+                if entity_id and entity_id not in entities:
+                    entities.append(entity_id)
+        if entities:
+            entity_lists[name] = entities
+    return entity_lists
+
+
+def _parse_room_neighbor_map(optim_conf: dict) -> dict[str, list[str]]:
+    """Translate heatpump_room_coupled_neighbors (per-room, comma-separated
+    0-based indices into heatpump_room_names) into a room-NAME-keyed
+    neighbor map, since ArxModel/arx_model operate on room names, not
+    optimization.py's absolute def_load_config indices."""
+    room_names = [str(n).strip() for n in (optim_conf.get("heatpump_room_names", []) or [])]
+    raw_neighbors = optim_conf.get("heatpump_room_coupled_neighbors", []) or []
+    neighbor_map: dict[str, list[str]] = {}
+    for i, name in enumerate(room_names):
+        if not name:
+            continue
+        raw = raw_neighbors[i] if i < len(raw_neighbors) else ""
+        neighbors: list[str] = []
+        for part in str(raw or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                j = int(part)
+            except ValueError:
+                continue
+            if 0 <= j < len(room_names) and j != i and room_names[j]:
+                neighbors.append(room_names[j])
+        neighbor_map[name] = neighbors
+    return neighbor_map
+
+
+async def _fill_missing_weather_from_open_meteo(
+    df_raw: pd.DataFrame,
+    retrieve_hass_conf: dict,
+    days_list: pd.date_range,
+    weather_columns: set[str],
+    fcst: Forecast,
+    logger: logging.Logger,
+) -> pd.DataFrame:
+    """Fill outdoor_temp/wind_speed/wind_bearing/ghi/dni/dhi for a refit's
+    df_raw from Open-Meteo's Historical Weather API.
+
+    Controlled by heatpump_weather_use_own_sensors (default True): when True,
+    only columns missing entirely (sensor unconfigured) or with gaps (partial
+    HA/InfluxDB history) are filled - a fully-covered sensor column is left
+    untouched. When False, every column in weather_columns is replaced
+    wholesale from Open-Meteo regardless of what sensors are configured.
+
+    A failed Open-Meteo fetch is logged and swallowed - the refit continues
+    with whatever df_raw already had, never crashes the refit over this.
+    """
+    use_own = retrieve_hass_conf.get("heatpump_weather_use_own_sensors", True)
+    needed = {
+        c
+        for c in weather_columns
+        if not use_own or c not in df_raw.columns or df_raw[c].isna().any()
+    }
+    if not needed:
+        return df_raw
+    try:
+        om_df = await fcst.get_historical_weather_from_open_meteo(days_list, list(needed))
+    except Exception:
+        logger.warning(
+            "Could not fetch Open-Meteo historical weather to fill %s - continuing "
+            "with whatever data is already available for this refit.",
+            sorted(needed),
+            exc_info=True,
+        )
+        return df_raw
+    om_df = om_df.reindex(df_raw.index, method="nearest", tolerance=fcst.freq)
+    for col in needed:
+        if col not in om_df.columns:
+            continue
+        if use_own and col in df_raw.columns:
+            # Own-sensors mode: only fill actual gaps, never overwrite a real reading.
+            df_raw[col] = df_raw[col].fillna(om_df[col])
+        else:
+            df_raw[col] = om_df[col]
+    return df_raw
+
+
+_REFIT_SENSOR_COLUMN_MAP = {
+    "heatpump_power_sensor": "electric_power",
+    "heatpump_gas_meter_sensor": "gas_consumption",
+    "heatpump_duty_sensor": "heatpump_duty",
+    "heatpump_flow_temp_sensor": "supply_temp",
+    "heatpump_outdoor_temp_sensor": "outdoor_temp",
+    "heatpump_weather_wind_speed_sensor": "wind_speed",
+    "heatpump_weather_wind_direction_sensor": "wind_bearing",
+    "heatpump_weather_ghi_sensor": "ghi",
+    "heatpump_weather_dni_sensor": "dni",
+    "heatpump_weather_dhi_sensor": "dhi",
+}
+_REFIT_MIN_ROWS = 500  # a handful of days at 15-30min resolution - below this, don't even try
+_MIN_COOCCURRENCE_ROWS = 20  # ~10h of real overlap at a 30-min step - enough
+# rows for least_squares to identify a genuinely free, weakly-regularized
+# coefficient from real signal, not noise.
+
+
+def _slugify_entity_id(entity_id: str) -> str:
+    """A stable, OpeningChannel-param-name-safe slug for an HA entity_id -
+    used for both this room's "opening_raw::<slug>" df column names and
+    the dynamic channel's own param_name (see
+    _build_room_opening_channel_schema). HA entity_ids are otherwise
+    already alphanumeric/underscore (domain.object_id) - only "." needs
+    handling."""
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(entity_id)).strip("_") or "unknown"
+
+
+def _build_room_opening_channel_schema(
+    df_room: pd.DataFrame, entity_ids: list[str], slug_by_entity: dict[str, str], logger: logging.Logger
+) -> list:
+    """This room's dynamically-sized RC-model opening channels (see
+    thermal_mass_physics.OpeningChannel) - the piece that lets a room
+    gain another opening sensor with zero code changes.
+
+    entity_ids[0] is EXCLUDED from main-effect channels - it keeps using
+    the fixed, always-present door_open_extra_loss_per_h core param (see
+    _run_rc_model_refit's own "door_open" column assignment).
+    entity_ids[1:] each get their own opening_main_channel. EVERY pair
+    among ALL of entity_ids (including pairs with entity_ids[0]) gets an
+    opening_interaction_channel ONLY if the fit window shows the two raw
+    columns simultaneously open in at least _MIN_COOCCURRENCE_ROWS rows -
+    a pair that never co-occurs has no real signal to fit an interaction
+    coefficient from, so skipping it entirely (rather than fitting a
+    permanently near-zero, regularized-toward-0 free parameter) keeps
+    the search space from growing needlessly with room size.
+
+    A room with 0 or 1 configured entities always returns [].
+    """
+    from emhass.thermal.thermal_mass_physics import (
+        opening_interaction_channel,
+        opening_main_channel,
+    )
+
+    if len(entity_ids) < 2:
+        return []
+
+    channels = [opening_main_channel(entity_id, slug_by_entity[entity_id]) for entity_id in entity_ids[1:]]
+
+    for idx_a in range(len(entity_ids)):
+        for idx_b in range(idx_a + 1, len(entity_ids)):
+            entity_a, entity_b = entity_ids[idx_a], entity_ids[idx_b]
+            col_a = f"opening_raw::{slug_by_entity[entity_a]}"
+            col_b = f"opening_raw::{slug_by_entity[entity_b]}"
+            if col_a not in df_room.columns or col_b not in df_room.columns:
+                continue
+            sig_a = pd.to_numeric(df_room[col_a], errors="coerce").fillna(0.0) >= 0.5
+            sig_b = pd.to_numeric(df_room[col_b], errors="coerce").fillna(0.0) >= 0.5
+            n_cooccur = int((sig_a & sig_b).sum())
+            if n_cooccur < _MIN_COOCCURRENCE_ROWS:
+                logger.debug(
+                    "rc-model-refit: opening pair %s/%s only co-occurs in %d row(s) "
+                    "(need >= %d) - no interaction channel this round.",
+                    slug_by_entity[entity_a],
+                    slug_by_entity[entity_b],
+                    n_cooccur,
+                    _MIN_COOCCURRENCE_ROWS,
+                )
+                continue
+            channels.append(
+                opening_interaction_channel(entity_a, slug_by_entity[entity_a], entity_b, slug_by_entity[entity_b])
+            )
+    return channels
+
+
+def _build_room_coupling_channel_schema(
+    df_room: pd.DataFrame, room_neighbor_names: list[str], neighbor_slug_by_name: dict[str, str]
+) -> list:
+    """This room's dynamically-sized RC-model coupling channels (see
+    thermal_mass_physics.coupling_channel) - one per declared neighbor
+    (heatpump_room_coupled_neighbors, resolved via
+    _parse_room_neighbor_map) that actually got a "coupling_raw::<slug>"
+    column assigned in _run_rc_model_refit's per-room loop (i.e. had real
+    retrieved temperature data this round - a declared neighbor with no
+    data is silently absent here, already logged as a warning at the
+    assignment site).
+
+    Unlike _build_room_opening_channel_schema's interaction channels, no
+    co-occurrence gating is needed: a neighbor's temperature is a
+    continuous signal, always "available" in the sense that matters here
+    (never sparse on/off like a door sensor), so every neighbor with a
+    resolved column gets its own channel unconditionally.
+    """
+    from emhass.thermal.thermal_mass_physics import coupling_channel
+
+    return [
+        coupling_channel(name, neighbor_slug_by_name[name])
+        for name in room_neighbor_names
+        if f"coupling_raw::{neighbor_slug_by_name[name]}" in df_room.columns
+    ]
+
+
+def _rc_coupling_kw_per_k(coupling_per_h: float, thermal_mass_kj_per_k: float) -> float:
+    """Convert one room's own fitted coupling::<slug> coefficient (1/h -
+    see thermal_mass_physics.coupling_channel) into the same kW/K units
+    heatpump_room_coupling_conductance/arx_model_coupling.json use.
+
+    First-principles derivation: a real conductance G [kW/K] between two
+    well-mixed zones satisfies C_i * dT_i/dt = G*(T_j-T_i) [energy
+    balance, C_i in kWh/K], i.e. dT_i/dt = (G/C_i)*(T_j-T_i). This room's
+    own fitted coupling::<slug> coefficient IS (G/C_i) directly - it
+    already feeds d_air_dt as `coeff * (T_neighbor - T_self)` in exactly
+    that form (see _simulate_open_loop's dynamic_coupling_gain) - so
+    G = coeff * C_i. C_i uses the exact same density*heat_capacity*volume
+    convention (2400 kg/m3 * 0.88 kJ/(kg*K)) ArxModel.coupling_coefficients_kw_per_k
+    and optimization.py::_add_thermal_battery_constraints already use,
+    converted from kJ/K to kWh/K (/3600) - see _build_rc_model_coupling_blob.
+
+    (An earlier version of this function instead reused
+    _add_rc_physics_dispatch_constraints's own emit_gain-based "1/(thermal
+    capacitance)" stand-in - that trick is dimensionally approximate
+    (emit_gain's real unit is 1/h, not 1/capacitance) and, when inverted,
+    produced conductances roughly 1000x too small versus a real-world
+    estimate and versus ArxModel's own volume-based result for the same
+    real Woonkamer/Keuken pair - caught by this session's own real-data
+    validation script. This volume-based derivation is the corrected one.)
+    """
+    return coupling_per_h * thermal_mass_kj_per_k / 3600.0
+
+
+def _build_rc_model_coupling_blob(
+    rooms_out: dict, neighbor_map: dict[str, list[str]], optim_conf: dict, dt_h: float
+) -> dict:
+    """{"pairs": [{"room_a","room_b","conductance_kw_per_k"}], "fitted_at_iso",
+    "dt_hours"} - same shape arx_model_coupling.json already uses (see
+    ArxModel.coupling_coefficients_kw_per_k). Each pair's value averages
+    both rooms' own independently-fitted coupling::<slug> coefficients
+    when both declared the other as a neighbor and both successfully
+    fit a channel for it this round; uses whichever single direction is
+    available otherwise. A pair with neither direction fitted this round
+    (e.g. one room's fit didn't clear the deploy gate) is simply absent -
+    not reported as a false zero.
+    """
+    room_names = [str(n).strip() for n in (optim_conf.get("heatpump_room_names", []) or [])]
+    room_volumes = optim_conf.get("heatpump_room_volume", []) or []
+    thermal_mass_kj_per_k_by_room: dict[str, float] = {}
+    for i, name in enumerate(room_names):
+        if not name:
+            continue
+        volume = float(room_volumes[i]) if i < len(room_volumes) and room_volumes[i] else 15.0
+        # Same density/heat_capacity defaults ArxModel's own
+        # coupling_coefficients_kw_per_k call site and
+        # optimization.py::_add_thermal_battery_constraints already use.
+        thermal_mass_kj_per_k_by_room[name] = 2400.0 * 0.88 * max(0.05, volume)
+
+    pairs_seen: set[tuple[str, str]] = set()
+    pairs_out: list[dict] = []
+    for room_name, neighbor_names in neighbor_map.items():
+        for neighbor_name in neighbor_names:
+            pair_key = tuple(sorted((room_name, neighbor_name)))
+            if pair_key in pairs_seen:
+                continue
+            pairs_seen.add(pair_key)
+            room_a, room_b = pair_key
+            values: list[float] = []
+            for this_room, other_room in ((room_a, room_b), (room_b, room_a)):
+                room_params = (rooms_out.get(this_room) or {}).get("params") or {}
+                coupling_val = room_params.get(f"coupling::{_slugify_entity_id(other_room)}")
+                thermal_mass = thermal_mass_kj_per_k_by_room.get(this_room)
+                if coupling_val is not None and thermal_mass is not None:
+                    values.append(_rc_coupling_kw_per_k(float(coupling_val), thermal_mass))
+            if values:
+                pairs_out.append({
+                    "room_a": room_a,
+                    "room_b": room_b,
+                    "conductance_kw_per_k": float(np.mean(values)),
+                })
+    return {
+        "pairs": pairs_out,
+        "fitted_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+        "dt_hours": dt_h,
+    }
+
+
+def _build_room_warm_start_array(prev_params: dict[str, float], channel_schema: list) -> np.ndarray:
+    """Assemble a full room_param_names-length warm-start array (fixed
+    core + this room's own dynamic channel tail, in that order - see
+    _fit_temperature_params's own room_param_names) from a persisted
+    params dict. Missing keys (a channel not yet in prev_params, or an
+    ancient blob missing a core name) fall back to that name's own
+    DEFAULT_X0/channel default - used both by tune_rc_model's normal
+    warm-starting and _fit_new_channels_only's fast incremental path."""
+    from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+    core = [float(prev_params.get(name, DEFAULT_X0[i])) for i, name in enumerate(PARAM_NAMES)]
+    tail = [float(prev_params.get(ch.param_name, ch.default)) for ch in channel_schema]
+    return np.array(core + tail, dtype=float)
+
+
+def _fit_new_channels_only(
+    df_room: pd.DataFrame,
+    n_rows: int,
+    prepare_kwargs: dict,
+    dt_h: float,
+    segment_len: int,
+    *,
+    prev_params: dict[str, float],
+    channel_schema: list,
+    new_channels: list,
+    regularization_overrides: dict[str, float],
+    facade2_weight: float,
+    facade3_weight: float,
+    phase_offsets: list[int] | None,
+    fit_electric_power: bool,
+    fit_gas_consumption: bool,
+    logger: logging.Logger,
+) -> dict | None:
+    """The "no full retrain" fast path: freeze every parameter this room
+    ALREADY has a previously-persisted value for (core physics + every
+    pre-existing opening channel) at that exact value, via
+    _fit_temperature_params's own fixed_overrides mechanism, leaving
+    ONLY new_channels' own coefficient(s) free. A small-dimensional, fast
+    fit that by construction cannot move any already-fitted value.
+    Single-restart (via warm_start_from), not the usual 3-restart hedge -
+    appropriate since nearly every dimension is frozen anyway.
+
+    Returns None (falls through to the caller's normal full search) when
+    prev_params is missing a core PARAM_NAMES entry - an ancient blob
+    from before that parameter existed.
+    """
+    from emhass.thermal.thermal_mass_physics import PARAM_NAMES
+
+    if any(name not in prev_params for name in PARAM_NAMES):
+        logger.debug(
+            "rc-model-refit: previous params blob is missing a core parameter - "
+            "falling back to a full search instead of an incremental fit."
+        )
+        return None
+
+    new_names = {ch.param_name for ch in new_channels}
+    fixed_overrides = {name: float(prev_params[name]) for name in PARAM_NAMES}
+    for ch in channel_schema:
+        if ch.param_name not in new_names:
+            fixed_overrides[ch.param_name] = float(prev_params.get(ch.param_name, ch.default))
+
+    return _fit_score_rc_model(
+        df_room,
+        n_rows,
+        prepare_kwargs,
+        dt_h,
+        segment_len,
+        regularization_overrides,
+        facade2_weight=facade2_weight,
+        facade3_weight=facade3_weight,
+        phase_offsets=phase_offsets,
+        warm_start_from=_build_room_warm_start_array(prev_params, channel_schema),
+        fit_electric_power=fit_electric_power,
+        fit_gas_consumption=fit_gas_consumption,
+        channel_schema=channel_schema,
+        fixed_overrides=fixed_overrides,
+    )
+
+
+def _fit_score_rc_model(
+    df_raw: pd.DataFrame,
+    n_rows: int,
+    prepare_kwargs: dict,
+    dt_h: float,
+    segment_len: int,
+    regularization_overrides: dict[str, float] | None = None,
+    facade2_weight: float = 0.0,
+    facade3_weight: float = 0.0,
+    phase_offsets: list[int] | None = None,
+    warm_start_from: np.ndarray | None = None,
+    fit_electric_power: bool = False,
+    fit_gas_consumption: bool = False,
+    channel_schema: list | None = None,
+    fixed_overrides: dict[str, float] | None = None,
+) -> dict:
+    """Split df_raw 70/15/15 chronologically and fit+score the RC model:
+    fit on train, score on held-out val (the only number that gates
+    deploy), retrain on train+val for the actually-deployed params, score
+    once on test (informational only, never gates anything).
+
+    :param phase_offsets: forwarded to _fit_temperature_params's own
+        phase_offsets - when given more than one offset, the fit is a
+        SINGLE joint optimization whose residual vector spans every phase
+        at once (the "multiple shooting" interval layout). Defaults to
+        None, today's exact single-fixed-phase behavior. When more than
+        one offset is given, params_train is ALSO scored against df_val at
+        every one of those offsets (see "phase_val_maes"/
+        "phase_val_mae_mean" below) - a robustness diagnostic, not a
+        selection mechanism (there's only one fitted params_final either
+        way).
+    :param warm_start_from: forwarded to _fit_temperature_params's own
+        warm_start_from - see that parameter's own docstring.
+    :param fit_electric_power: forwarded to _fit_temperature_params's own
+        fit_electric_power - see that parameter's own docstring.
+    :param fit_gas_consumption: forwarded to _fit_temperature_params's own
+        fit_gas_consumption - see that parameter's own docstring. Requires
+        fit_electric_power=True (enforced by the caller, see
+        _run_rc_model_refit).
+    :param channel_schema: this room's dynamic opening channels (see
+        thermal_mass_physics.OpeningChannel /
+        _build_room_opening_channel_schema) - forwarded to every
+        _prepare_inputs call (so each split's ThermalInputs.opening_channels
+        is populated) and to _fit_temperature_params (so its
+        room_param_names/bounds include them). None/[] (the common
+        0-1-opening room) is byte-identical to today.
+    :param fixed_overrides: forwarded to both _fit_temperature_params
+        calls below (train-only and trainval) - used by
+        _fit_new_channels_only to freeze every already-known parameter
+        (core + pre-existing channels) at its previously-persisted value,
+        leaving only a brand-new channel's own coefficient(s) free.
+    :return: {"val_mae", "test_mae", "params_final", "fit_info", "n_val_rows",
+        "trainval_index", "trainval_actual_room", "trainval_actual_electric",
+        "trainval_actual_gas", "test_index", "test_actual_room",
+        "test_pred_room", "test_actual_electric", "test_pred_electric",
+        "test_actual_gas", "test_pred_gas"} - val_mae is float("inf") when
+        there aren't enough rows for a meaningful held-out split. The
+        trainval_*/test_* entries are a free byproduct of the same
+        simulate calls already run for val_mae/test_mae (None when there
+        weren't enough test rows). The electric variants are None unless
+        fit_electric_power is True; the gas variants are None unless
+        fit_gas_consumption is True. When phase_offsets has more than one
+        entry, also includes "phase_val_maes" (val_mae at each offset, in
+        offset order) and "phase_val_mae_mean".
+    """
+    from emhass.thermal.thermal_mass_physics import (
+        _fit_temperature_params,
+        _prepare_inputs,
+        _simulate_segmented,
+    )
+
+    i_train_end = max(1, int(round(n_rows * 0.70)))
+    i_val_end = max(i_train_end + 1, int(round(n_rows * 0.85)))
+    split1, split2 = df_raw.index[i_train_end], df_raw.index[min(i_val_end, n_rows - 1)]
+    df_train = df_raw[df_raw.index < split1]
+    df_val = df_raw[(df_raw.index >= split1) & (df_raw.index < split2)]
+    df_test = df_raw[df_raw.index >= split2]
+    df_trainval = df_raw[df_raw.index < split2]
+    if len(df_val) < 10:
+        return {
+            "val_mae": float("inf"),
+            "test_mae": None,
+            "params_final": None,
+            "fit_info": {},
+            "n_val_rows": len(df_val),
+            "trainval_index": None,
+            "trainval_actual_room": None,
+            "trainval_actual_electric": None,
+            "trainval_actual_gas": None,
+            "test_index": None,
+            "test_actual_room": None,
+            "test_pred_room": None,
+            "test_actual_electric": None,
+            "test_pred_electric": None,
+            "test_actual_gas": None,
+            "test_pred_gas": None,
+        }
+
+    def _score(
+        inputs, params, want_electric: bool = False, want_gas: bool = False
+    ) -> tuple[float, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        sim_out = _simulate_segmented(
+            inputs,
+            params,
+            dt_h=dt_h,
+            segment_len=segment_len,
+            facade2_weight=facade2_weight,
+            facade3_weight=facade3_weight,
+            return_electric=want_electric,
+            return_gas=want_gas,
+        )
+        if want_gas:
+            pred, pred_electric, pred_gas = sim_out
+        elif want_electric:
+            pred, pred_electric = sim_out
+            pred_gas = None
+        else:
+            pred, pred_electric, pred_gas = sim_out, None, None
+        finite = np.isfinite(inputs.room)
+        mae = float(np.mean(np.abs(pred[finite] - inputs.room[finite])))
+        return mae, pred, pred_electric, pred_gas
+
+    thermal_inputs_train = _prepare_inputs(df_train, channel_schema=channel_schema, **prepare_kwargs)
+    params_train, _fit_info_train = _fit_temperature_params(
+        thermal_inputs_train,
+        dt_h=dt_h,
+        segment_len=segment_len,
+        max_nfev=300,
+        regularization_overrides=regularization_overrides,
+        facade2_weight=facade2_weight,
+        facade3_weight=facade3_weight,
+        phase_offsets=phase_offsets,
+        warm_start_from=warm_start_from,
+        fit_electric_power=fit_electric_power,
+        fit_gas_consumption=fit_gas_consumption,
+        channel_schema=channel_schema,
+        fixed_overrides=fixed_overrides,
+    )
+    val_mae, _val_pred, _, _ = _score(
+        _prepare_inputs(df_val, channel_schema=channel_schema, **prepare_kwargs), params_train
+    )
+
+    thermal_inputs_trainval = _prepare_inputs(df_trainval, channel_schema=channel_schema, **prepare_kwargs)
+    params_final, fit_info = _fit_temperature_params(
+        thermal_inputs_trainval,
+        dt_h=dt_h,
+        segment_len=segment_len,
+        max_nfev=300,
+        regularization_overrides=regularization_overrides,
+        facade2_weight=facade2_weight,
+        facade3_weight=facade3_weight,
+        phase_offsets=phase_offsets,
+        warm_start_from=warm_start_from,
+        fit_electric_power=fit_electric_power,
+        fit_gas_consumption=fit_gas_consumption,
+        channel_schema=channel_schema,
+        fixed_overrides=fixed_overrides,
+    )
+    # Test-split prediction/actual arrays are kept (not just reduced to a
+    # scalar MAE) - free byproduct of the same simulate call, used by the
+    # caller to build a train/test/pred plot DataFrame for ONLY the winning
+    # candidate (see _run_rc_model_refit) without any extra simulation.
+    test_mae = None
+    test_index = None
+    test_actual_room = None
+    test_pred_room = None
+    test_actual_electric = None
+    test_pred_electric = None
+    test_actual_gas = None
+    test_pred_gas = None
+    if len(df_test) >= 10:
+        thermal_inputs_test = _prepare_inputs(df_test, channel_schema=channel_schema, **prepare_kwargs)
+        test_mae, test_pred_room, test_pred_electric, test_pred_gas = _score(
+            thermal_inputs_test, params_final, want_electric=fit_electric_power, want_gas=fit_gas_consumption
+        )
+        test_index = df_test.index
+        test_actual_room = thermal_inputs_test.room
+        if fit_electric_power:
+            test_actual_electric = thermal_inputs_test.electric
+        if fit_gas_consumption:
+            test_actual_gas = thermal_inputs_test.gas
+
+    result = {
+        "val_mae": val_mae,
+        "test_mae": test_mae,
+        "params_final": params_final,
+        "fit_info": fit_info,
+        "n_val_rows": len(df_val),
+        "trainval_index": df_trainval.index,
+        "trainval_actual_room": thermal_inputs_trainval.room,
+        "trainval_actual_electric": thermal_inputs_trainval.electric if fit_electric_power else None,
+        "trainval_actual_gas": thermal_inputs_trainval.gas if fit_gas_consumption else None,
+        "test_index": test_index,
+        "test_actual_room": test_actual_room,
+        "test_pred_room": test_pred_room,
+        "test_actual_electric": test_actual_electric,
+        "test_pred_electric": test_pred_electric,
+        "test_actual_gas": test_actual_gas,
+        "test_pred_gas": test_pred_gas,
+    }
+    # Robustness diagnostic only - there's a single params_train/params_final
+    # either way (the joint fit above already had to explain every phase at
+    # once), this just reports how much a single FIXED phase (today's
+    # default) would have distorted the apparent val score.
+    if phase_offsets and len(phase_offsets) > 1:
+        phase_val_maes = [
+            _score(_prepare_inputs(df_val.iloc[off:], channel_schema=channel_schema, **prepare_kwargs), params_train)[0]
+            if len(df_val) - off >= 10
+            else val_mae
+            for off in phase_offsets
+        ]
+        result["phase_val_maes"] = phase_val_maes
+        result["phase_val_mae_mean"] = float(np.mean(phase_val_maes))
+    return result
+
+
+async def _run_rc_model_refit(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    *,
+    warm_start_from: dict[str, dict[str, float]] | None = None,
+) -> dict | None:
+    """Refit the thermal-mass physics model against fresh Home Assistant history
+    and deploy it for dispatch (heatpump_dispatch_model=rc_model) to use.
+
+    Intended to be triggered on a schedule (weekly or so) via a Home Assistant
+    automation, same "externally triggered, no scheduler inside EMHASS" pattern
+    as forecast-model-fit/tune. Pulls a rolling window of history through
+    RetrieveHass.get_data() - routed to InfluxDB when use_influxdb is
+    configured, since the HA recorder's own retention is far shorter than
+    the multi-week window a physics refit needs.
+
+    Multi-room: fits N independent single-zone models, one per configured
+    heatpump_room_temp_sensors entry (see _resolve_room_temp_entity_map) -
+    each room's own temperature history against the SAME shared weather/
+    duty/electric/gas history (one InfluxDB fetch for everything, a
+    per-room DataFrame built via df_raw.assign(room_temp=...) - see
+    refit_arx_model's own dfs_by_room construction, the precedent this
+    mirrors). Facade orientation and building-mass-class stay single,
+    global config applied identically to every room's fit for this pass.
+    Room-to-room coupling is NOT part of this fit's dispatch effect at
+    all - it's real R-based physics applied at dispatch time instead (see
+    optimization.py::_add_rc_physics_dispatch_constraints's own
+    coupling_flow_vars handling); this refit only estimates each pair's
+    conductance (see _build_rc_model_coupling_blob) for optional use there.
+
+    Each room's fit is judged against rc_model_refit_max_mae_c
+    independently: a room whose held-out validation MAE clears the gate
+    updates ITS OWN entry in the persisted rc_model_params.json; a room
+    that doesn't keeps whatever was already persisted for it (or stays
+    absent if it's never had a successful fit) - one room's bad fit
+    (e.g. a sensor outage during the window) never blocks or rolls back
+    another room's successful refit.
+
+    Shared body for both refit_rc_model (warm_start_from=None, every fit
+    uses the usual 3-restart hedge) and tune_rc_model (warm_start_from=a
+    {room_name: params_array} map built from the currently-deployed
+    model, one entry per room that already has one - see tune_rc_model's
+    own docstring) - see _fit_temperature_params's own warm_start_from
+    docstring for what threading a room's array through changes. A room
+    with no entry in the map (never successfully fit before) falls back
+    to a full, non-warm-started fit for that room only - other rooms are
+    unaffected.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :param warm_start_from: room_name -> raw persisted params dict (NOT a
+        PARAM_NAMES-ordered array - see _build_room_warm_start_array,
+        called below once this room's own channel_schema is known, for
+        where that conversion happens). Forwarded per-room to every
+        internal _fit_temperature_params call for that room - see that
+        parameter's own docstring.
+    :return: A summary dict for the web UI, or None when disabled/failed
+    :rtype: dict | None
+    """
+    optim_conf = input_data_dict["optim_conf"]
+    retrieve_hass_conf = input_data_dict["retrieve_hass_conf"]
+    emhass_conf = input_data_dict["emhass_conf"]
+    rh = input_data_dict["rh"]
+
+    if not optim_conf.get("rc_model_refit_enabled", False):
+        logger.debug("rc-model-refit: disabled (rc_model_refit_enabled=False)")
+        return None
+    if not retrieve_hass_conf.get("use_influxdb", False):
+        logger.error(
+            "rc-model-refit: use_influxdb is not enabled. The refit window "
+            "(rc_model_refit_window_days) is normally far longer than Home "
+            "Assistant's own recorder retention - configure InfluxDB rather than "
+            "risk silently fitting on a truncated REST window."
+        )
+        return None
+
+    room_entity_map = _resolve_room_temp_entity_map(optim_conf, retrieve_hass_conf)
+    if not room_entity_map:
+        logger.error("rc-model-refit: no rooms with a configured heatpump_room_temp_sensors entry")
+        return None
+
+    # Per-room opening/blind sensors (opt-in per room). opening_entity_lists
+    # is a per-room, ARBITRARY-length list (see
+    # _resolve_room_opening_entity_lists) - a room with no configured
+    # opening simply gets an empty list, same as an unconfigured field
+    # always has (_prepare_inputs's own 0.0 default takes over).
+    opening_entity_lists = _resolve_room_opening_entity_lists(optim_conf, retrieve_hass_conf)
+    blind_entity_map = _resolve_room_blind_entity_map(optim_conf, retrieve_hass_conf)
+    # Declared room-to-room neighbors (heatpump_room_coupled_neighbors) -
+    # already exists and is already used by refit_arx_model/dispatch;
+    # reused here unchanged so the RC model can also fit a real coupling
+    # channel per declared neighbor (see _build_room_coupling_channel_schema
+    # below). A neighbor's own temperature entity is already covered by
+    # room_entity_map.values() below, so no new entry is needed in
+    # all_entities - it's already fetched.
+    neighbor_map = _parse_room_neighbor_map(optim_conf)
+
+    # Global, shared-across-every-room sensors (weather, duty, electric,
+    # gas): unlike room_entity_map, none of these have a per-room concept
+    # of their own.
+    sensor_map: dict[str, str] = {}
+    for conf_key, column in _REFIT_SENSOR_COLUMN_MAP.items():
+        entity_id = retrieve_hass_conf.get(conf_key, "")
+        if entity_id:
+            sensor_map[entity_id] = column
+        else:
+            logger.warning(
+                "rc-model-refit: %s is not configured - '%s' will use its static "
+                "default for this refit.",
+                conf_key,
+                column,
+            )
+
+    from emhass.thermal.thermal_mass_physics import (
+        PARAM_NAMES,
+        _infer_timestep_hours,
+        mass_tau_h_anchor_from_building_class,
+        tau_emit_h_anchor_from_emitter_type,
+    )
+
+    window_days = int(
+        optim_conf.get("rc_model_refit_window_days", "") or optim_conf.get("heatpump_refit_window_days", 180)
+    )
+    days_list = utils.get_days_list(window_days)
+    all_entities = list(
+        dict.fromkeys(
+            [
+                *sensor_map.keys(),
+                *room_entity_map.values(),
+                *(e for entities in opening_entity_lists.values() for e in entities),
+                *blind_entity_map.values(),
+            ]
+        )
+    )
+    if not await rh.get_data(days_list, all_entities):
+        logger.error("rc-model-refit: failed to retrieve history from Home Assistant/InfluxDB")
+        return None
+
+    df_raw = rh.df_final.rename(columns=sensor_map)
+    df_raw = df_raw.loc[:, ~df_raw.columns.duplicated()]
+    df_raw = await _fill_missing_weather_from_open_meteo(
+        df_raw,
+        retrieve_hass_conf,
+        days_list,
+        {"outdoor_temp", "wind_speed", "wind_bearing", "ghi", "dni", "dhi"},
+        input_data_dict["fcst"],
+        logger,
+    )
+
+    # Held-out chronological 70/15/15 split, fit, and scoring all live in
+    # _fit_score_rc_model (same "test is touched exactly once, never for a
+    # decision" discipline as refit_arx_model's own split).
+    prepare_kwargs = {
+        "latitude": float(retrieve_hass_conf["Latitude"]),
+        "longitude": float(retrieve_hass_conf["Longitude"]),
+    }
+    dt_h = _infer_timestep_hours(df_raw.index)
+    segment_len = max(1, round(24.0 / dt_h))  # ~24h segments, matching the original fit
+
+    # facade_azimuth_deg/facade_tilt_deg (and facade2/facade3's own pairs -
+    # optional extra orientation slots, e.g. a dakraam or a secondary
+    # window facing a different way than the primary facade) always stay
+    # genuinely fittable - a configured value is never hard-pinned. When
+    # configured, it becomes a MUCH stronger regularisation anchor than
+    # the mild default pull. Weight (facade2_weight/facade3_weight) is
+    # different: always a hard configured constant, never fitted at all -
+    # it isn't something a temperature-only fit can identify - defaulting
+    # to 0.0 (slot disabled, exactly today's single-orientation behavior)
+    # when unconfigured. A room/window orientation is a property of the
+    # ROOM, not the heat pump - heatpump_room_facade_azimuth_deg and
+    # friends are per-room arrays (Rooms tab, optim_conf), resolved by
+    # room index inside the per-room loop below (see room_name_to_index)
+    # rather than read once here as a shared global.
+    room_names_cfg = [str(n).strip() for n in (optim_conf.get("heatpump_room_names", []) or [])]
+    room_name_to_index = {name: i for i, name in enumerate(room_names_cfg) if name}
+
+    def _room_facade_config(room_name: str) -> tuple[dict[str, float], float, float]:
+        idx = room_name_to_index.get(room_name)
+        overrides: dict[str, float] = {}
+        if idx is not None:
+            for slot in ("facade", "facade2", "facade3"):
+                azimuth_list = optim_conf.get(f"heatpump_room_{slot}_azimuth_deg", []) or []
+                tilt_list = optim_conf.get(f"heatpump_room_{slot}_tilt_deg", []) or []
+                azimuth_str = azimuth_list[idx] if idx < len(azimuth_list) else ""
+                tilt_str = tilt_list[idx] if idx < len(tilt_list) else ""
+                if azimuth_str:
+                    overrides[f"{slot}_azimuth_deg"] = float(azimuth_str)
+                if tilt_str:
+                    overrides[f"{slot}_tilt_deg"] = float(tilt_str)
+            weight2_list = optim_conf.get("heatpump_room_facade2_weight", []) or []
+            weight3_list = optim_conf.get("heatpump_room_facade3_weight", []) or []
+            w2 = float(weight2_list[idx] or 0.0) if idx < len(weight2_list) and weight2_list[idx] else 0.0
+            w3 = float(weight3_list[idx] or 0.0) if idx < len(weight3_list) and weight3_list[idx] else 0.0
+        else:
+            w2 = w3 = 0.0
+        return overrides, w2, w3
+
+    # Same soft-anchor treatment (never a hard pin) for building thermal
+    # mass and heat-emitter response time - see
+    # thermal_mass_physics.py's own mass_tau_h_anchor_from_building_class/
+    # tau_emit_h_anchor_from_emitter_type for the ISO 13790 table / HVAC
+    # rule-of-thumb estimates behind these, and why floor area itself is
+    # never needed. Both return None (no override added - fully free,
+    # today's exact unconfigured behavior) for an empty or unrecognised
+    # config value.
+    base_regularization_overrides: dict[str, float] = {}
+    mass_class_anchor = mass_tau_h_anchor_from_building_class(
+        retrieve_hass_conf.get("heatpump_building_mass_class", "")
+    )
+    if mass_class_anchor is not None:
+        base_regularization_overrides["mass_tau_h"] = mass_class_anchor
+    emitter_anchor = tau_emit_h_anchor_from_emitter_type(retrieve_hass_conf.get("heatpump_emitter_type", ""))
+    if emitter_anchor is not None:
+        base_regularization_overrides["tau_emit_h"] = emitter_anchor
+
+    # Opt-in, off by default: fitting at a single FIXED segment-start phase
+    # (today's only behavior) risks the "multiple shooting" segmentation
+    # quietly biasing toward whatever time-of-day happens to land on
+    # segment boundaries - see _fit_temperature_params's own phase_offsets
+    # docstring. Built ONCE here and threaded through every fit below - a
+    # single JOINT fit per call, not num_phases independent ones, so the
+    # added cost is roughly linear in num_phases (residual-vector length),
+    # not a multiplied restart count.
+    phase_robust_enabled = bool(optim_conf.get("rc_model_refit_phase_robust_enabled", False))
+    num_phases = int(optim_conf.get("rc_model_refit_num_phases", 4))
+    phase_offsets = (
+        [round(i * segment_len / num_phases) for i in range(num_phases)] if phase_robust_enabled else None
+    )
+
+    # Opt-in, off by default: adds a joint electric-power residual block to
+    # every fit below (see _fit_temperature_params's own fit_electric_power
+    # docstring) - only meaningful (and only gated on) when
+    # heatpump_power_sensor is actually configured, same "no sensor, no
+    # target" precedence rule real sensors get elsewhere in this file.
+    fit_electric_power = bool(
+        optim_conf.get("rc_model_refit_fit_electric_power_enabled", False)
+    ) and bool(retrieve_hass_conf.get("heatpump_power_sensor", ""))
+
+    # Opt-in, off by default, requires fit_electric_power too (the
+    # bivalent-parallel capacity split needs the COP/electric machinery
+    # already active) - same "no sensor, no target" precedence rule as
+    # fit_electric_power above.
+    fit_gas_consumption = fit_electric_power and bool(
+        optim_conf.get("rc_model_refit_fit_gas_consumption_enabled", False)
+    ) and bool(retrieve_hass_conf.get("heatpump_gas_meter_sensor", ""))
+
+    def _fit_score(
+        df: pd.DataFrame,
+        rows: int,
+        room_warm_start: np.ndarray | None,
+        room_regularization_overrides: dict[str, float],
+        room_facade2_weight: float,
+        room_facade3_weight: float,
+        channel_schema: list | None = None,
+    ) -> dict:
+        return _fit_score_rc_model(
+            df,
+            rows,
+            prepare_kwargs,
+            dt_h,
+            segment_len,
+            room_regularization_overrides,
+            facade2_weight=room_facade2_weight,
+            facade3_weight=room_facade3_weight,
+            phase_offsets=phase_offsets,
+            warm_start_from=room_warm_start,
+            fit_electric_power=fit_electric_power,
+            fit_gas_consumption=fit_gas_consumption,
+            channel_schema=channel_schema,
+        )
+
+    max_mae = float(optim_conf.get("rc_model_refit_max_mae_c", 1.5))
+
+    # Load the previously-deployed blob once, up front: each room below
+    # only ever overwrites ITS OWN entry when it clears its own val-gate
+    # this round - a room that fails its gate, or wasn't part of this
+    # round's room_entity_map at all, keeps whatever was already
+    # persisted for it.
+    prev_blob = await load_json_blob(emhass_conf, "rc_model_params.json", logger, default={})
+    rooms_out: dict[str, dict] = dict((prev_blob or {}).get("rooms") or {})
+
+    room_temp_test_plot_df: dict[str, pd.DataFrame] = {}
+    electric_test_plot_df: dict[str, pd.DataFrame] = {}
+    gas_test_plot_df: dict[str, pd.DataFrame] = {}
+    room_val_mae: dict[str, float] = {}
+    room_test_mae: dict[str, float] = {}
+    room_fit_source: dict[str, str] = {}
+    room_n_rows: dict[str, int] = {}
+    # Standalone electric/gas held-out MAE, per room - report-only (never
+    # gates the deploy decision, that stays the combined `mae` above),
+    # purely derived from the SAME test_actual_electric/test_pred_electric
+    # arrays already captured for electric_test_plot_df below.
+    room_electric_mae: dict[str, float] = {}
+    room_gas_mae: dict[str, float] = {}
+    rooms_deployed: list[str] = []
+    any_scored = False
+
+    def _build_test_plot_df(actual_trainval: pd.Series, actual_test: pd.Series, pred_test: pd.Series) -> pd.DataFrame:
+        plot_index = actual_trainval.index.union(actual_test.index).union(pred_test.index)
+        df_plot_qty = pd.DataFrame(index=plot_index, columns=["train", "test", "pred"], dtype=float)
+        df_plot_qty.loc[actual_trainval.index, "train"] = actual_trainval.to_numpy()
+        df_plot_qty.loc[actual_test.index, "test"] = actual_test.to_numpy()
+        df_plot_qty.loc[pred_test.index, "pred"] = pred_test.to_numpy()
+        return df_plot_qty
+
+    for room_name, entity_id in room_entity_map.items():
+        logger.debug("rc-model-refit: room %s - starting", room_name)
+        _t_room = _time.monotonic()
+        if entity_id not in rh.df_final.columns:
+            logger.warning(
+                "rc-model-refit: no data retrieved for room %s (%s) - skipped.",
+                room_name,
+                entity_id,
+            )
+            continue
+        df_room = df_raw.assign(room_temp=rh.df_final[entity_id].reindex(df_raw.index))
+
+        # This room's own configured openings (arbitrary count - see
+        # _resolve_room_opening_entity_lists). Each configured opening gets
+        # its OWN separate raw column - entities[0] as "door_open" (the
+        # fixed core param's own signal), and EVERY entity (including
+        # entities[0], aliased) also as "opening_raw::<slug>" so a pairwise
+        # interaction can uniformly reference either side without special-
+        # casing the primary opening (see thermal_mass_physics.py's
+        # OpeningChannel/_prepare_inputs handling). Raw values throughout,
+        # no >= 0.5 threshold - consistent with _prepare_inputs's own
+        # raw-passthrough convention.
+        room_opening_entities = opening_entity_lists.get(room_name, [])
+        slug_by_entity = {entity_id: _slugify_entity_id(entity_id) for entity_id in room_opening_entities}
+        for j, opening_entity_id in enumerate(room_opening_entities):
+            if opening_entity_id not in rh.df_final.columns:
+                continue
+            raw_series = rh.df_final[opening_entity_id].reindex(df_raw.index)
+            if j == 0:
+                df_room = df_room.assign(door_open=raw_series)
+            df_room = df_room.assign(**{f"opening_raw::{slug_by_entity[opening_entity_id]}": raw_series})
+
+        room_blind_id = blind_entity_map.get(room_name)
+        if room_blind_id and room_blind_id in rh.df_final.columns:
+            df_room = df_room.assign(blind_position=rh.df_final[room_blind_id].reindex(df_raw.index))
+
+        # Declared thermal-coupling neighbors (heatpump_room_coupled_neighbors,
+        # already resolved once above via _parse_room_neighbor_map) - each
+        # gets its own "coupling_raw::<slug>" column holding the NEIGHBOR's
+        # own already-fetched raw temperature (room_entity_map covers every
+        # configured room, so this is never a new InfluxDB fetch). A
+        # declared neighbor with no configured/retrieved temperature data
+        # is skipped with a warning, not an error.
+        room_neighbor_names = neighbor_map.get(room_name, [])
+        neighbor_slug_by_name = {n: _slugify_entity_id(n) for n in room_neighbor_names}
+        for neighbor_name in room_neighbor_names:
+            neighbor_entity_id = room_entity_map.get(neighbor_name)
+            if not neighbor_entity_id or neighbor_entity_id not in rh.df_final.columns:
+                logger.warning(
+                    "rc-model-refit: room %s declares neighbor %s with no configured/"
+                    "retrieved temperature data - no coupling channel this round.",
+                    room_name,
+                    neighbor_name,
+                )
+                continue
+            df_room = df_room.assign(**{
+                f"coupling_raw::{neighbor_slug_by_name[neighbor_name]}":
+                    rh.df_final[neighbor_entity_id].reindex(df_raw.index)
+            })
+
+        df_room = df_room.dropna(subset=["room_temp"])
+        n_rows = len(df_room)
+        if n_rows < _REFIT_MIN_ROWS:
+            logger.warning(
+                "rc-model-refit: room %s has only %d room_temp data points over %d "
+                "days (need at least %d) - skipped.",
+                room_name,
+                n_rows,
+                window_days,
+                _REFIT_MIN_ROWS,
+            )
+            continue
+
+        channel_schema = _build_room_opening_channel_schema(df_room, room_opening_entities, slug_by_entity, logger)
+        channel_schema = channel_schema + _build_room_coupling_channel_schema(
+            df_room, room_neighbor_names, neighbor_slug_by_name
+        )
+
+        room_warm_start_params = (warm_start_from or {}).get(room_name)
+        room_warm_start = (
+            _build_room_warm_start_array(room_warm_start_params, channel_schema)
+            if room_warm_start_params
+            else None
+        )
+        room_facade_overrides, room_facade2_weight, room_facade3_weight = _room_facade_config(room_name)
+        room_regularization_overrides = {**base_regularization_overrides, **room_facade_overrides}
+
+        # "No full retrain" fast path: when this room's CURRENT channel
+        # schema contains a channel the LAST persisted blob doesn't know
+        # about yet (a newly-configured 2nd+ opening, or a pair that only
+        # now shows real co-occurrence), fit ONLY that new channel's own
+        # coefficient(s), with every already-known parameter (core +
+        # pre-existing channels) hard-frozen at its previous value - see
+        # _fit_new_channels_only. Self-gated on max_mae below: a fast fit
+        # that doesn't clear the bar simply falls through to a full fit.
+        prev_room_blob = rooms_out.get(room_name)
+        known_channel_names = {
+            m["param_name"]
+            for m in (prev_room_blob or {}).get("opening_channels", [])
+            + (prev_room_blob or {}).get("opening_interactions", [])
+            + (prev_room_blob or {}).get("coupling_channels", [])
+        }
+        new_channels = [ch for ch in channel_schema if ch.param_name not in known_channel_names]
+        incremental = None
+        if new_channels and prev_room_blob and prev_room_blob.get("params"):
+            logger.debug(
+                "rc-model-refit: room %s - %d new opening channel(s) detected (%s) - "
+                "trying incremental fit before a full search.",
+                room_name,
+                len(new_channels),
+                ", ".join(ch.param_name for ch in new_channels),
+            )
+            incremental = _fit_new_channels_only(
+                df_room, n_rows, prepare_kwargs, dt_h, segment_len,
+                prev_params=prev_room_blob["params"],
+                channel_schema=channel_schema,
+                new_channels=new_channels,
+                regularization_overrides=room_regularization_overrides,
+                facade2_weight=room_facade2_weight,
+                facade3_weight=room_facade3_weight,
+                phase_offsets=phase_offsets,
+                fit_electric_power=fit_electric_power,
+                fit_gas_consumption=fit_gas_consumption,
+                logger=logger,
+            )
+
+        if incremental is not None and incremental["val_mae"] <= max_mae:
+            logger.info(
+                "rc-model-refit: room %s - incremental fit for %d new channel(s) "
+                "cleared the deploy gate (val_mae=%.3f) - skipping the full "
+                "search this round.",
+                room_name,
+                len(new_channels),
+                incremental["val_mae"],
+            )
+            any_scored = True
+            fit_source, chosen = "incremental", incremental
+        else:
+            logger.debug("rc-model-refit: room %s - starting baseline fit (n_rows=%d)", room_name, n_rows)
+            _t_baseline = _time.monotonic()
+            baseline = _fit_score(
+                df_room, n_rows, room_warm_start,
+                room_regularization_overrides, room_facade2_weight, room_facade3_weight,
+                channel_schema=channel_schema,
+            )
+            any_scored = True
+            logger.debug(
+                "rc-model-refit: room %s - baseline fit done in %.1fs (val_mae=%.3f)",
+                room_name,
+                _time.monotonic() - _t_baseline,
+                baseline["val_mae"],
+            )
+            if phase_robust_enabled and "phase_val_maes" in baseline:
+                logger.info(
+                    "rc-model-refit: room %s phase-robustness - val_mae per phase %s (mean %.3f)",
+                    room_name,
+                    [round(v, 3) for v in baseline["phase_val_maes"]],
+                    baseline["phase_val_mae_mean"],
+                )
+            if baseline["val_mae"] == float("inf"):
+                logger.error(
+                    "rc-model-refit: room %s - too few validation rows (%d) after a "
+                    "70/15/15 chronological split of %d rows - skipped, keeping "
+                    "this room's previously deployed model.",
+                    room_name,
+                    baseline["n_val_rows"],
+                    n_rows,
+                )
+                continue
+            fit_source, chosen = "baseline", baseline
+
+        # Recorded for every scored room regardless of the gate below (same
+        # "report the rejected MAE too" visibility a failed refit should
+        # give) - only rooms_out/rooms_deployed/the plot dicts stay gated
+        # on actually clearing it.
+        val_mae = chosen["val_mae"]
+        test_mae = chosen["test_mae"]
+        room_val_mae[room_name] = val_mae
+        room_test_mae[room_name] = test_mae
+        room_fit_source[room_name] = fit_source
+        room_n_rows[room_name] = n_rows
+        if val_mae > max_mae:
+            logger.error(
+                "rc-model-refit: room %s held-out validation MAE %.3f°C exceeds "
+                "rc_model_refit_max_mae_c (%.3f°C) - keeping this room's "
+                "previously deployed model, not overwriting.",
+                room_name,
+                val_mae,
+                max_mae,
+            )
+            continue
+
+        params_final = chosen["params_final"]
+        fit_info = chosen["fit_info"]
+
+        # Train/test/predicted plot data - same "train"/"test"/"pred" column
+        # shape refit_arx_model's own honest-test-report already builds
+        # (see utils.get_room_temp_test_plot_html), keyed by this room's
+        # real name. Free byproduct of the same simulate calls
+        # _fit_score_rc_model already ran for val_mae/test_mae - None when
+        # there weren't enough test rows for an honest report.
+        if chosen.get("test_index") is not None:
+            room_temp_test_plot_df[room_name] = _build_test_plot_df(
+                pd.Series(chosen["trainval_actual_room"], index=chosen["trainval_index"]),
+                pd.Series(chosen["test_actual_room"], index=chosen["test_index"]),
+                pd.Series(chosen["test_pred_room"], index=chosen["test_index"]),
+            )
+            if fit_electric_power and chosen.get("test_pred_electric") is not None:
+                electric_test_plot_df[room_name] = _build_test_plot_df(
+                    pd.Series(chosen["trainval_actual_electric"], index=chosen["trainval_index"]),
+                    pd.Series(chosen["test_actual_electric"], index=chosen["test_index"]),
+                    pd.Series(chosen["test_pred_electric"], index=chosen["test_index"]),
+                )
+                room_electric_mae[room_name] = float(np.mean(np.abs(
+                    np.asarray(chosen["test_pred_electric"]) - np.asarray(chosen["test_actual_electric"])
+                )))
+            if fit_gas_consumption and chosen.get("test_pred_gas") is not None:
+                gas_test_plot_df[room_name] = _build_test_plot_df(
+                    pd.Series(chosen["trainval_actual_gas"], index=chosen["trainval_index"]),
+                    pd.Series(chosen["test_actual_gas"], index=chosen["test_index"]),
+                    pd.Series(chosen["test_pred_gas"], index=chosen["test_index"]),
+                )
+                room_gas_mae[room_name] = float(np.mean(np.abs(
+                    np.asarray(chosen["test_pred_gas"]) - np.asarray(chosen["test_actual_gas"])
+                )))
+
+        room_param_names = PARAM_NAMES + [ch.param_name for ch in channel_schema]
+        params_dict = {name: float(value) for name, value in zip(room_param_names, params_final, strict=True)}
+        rooms_out[room_name] = {
+            "params": params_dict,
+            # This room's dynamic opening-channel metadata (see
+            # thermal_mass_physics.OpeningChannel) - needed because
+            # params_dict's channel keys are now data/config-derived, not
+            # enumerable from any global constant. Every reader of a
+            # persisted room's params (tune_rc_model's warm-start,
+            # optimization.py's dispatch) uses this to know exactly which
+            # dynamic channels this params blob corresponds to, independent
+            # of what's currently configured.
+            "opening_channels": [
+                {"entity_id": ch.entity_ids[0], "param_name": ch.param_name}
+                for ch in channel_schema
+                if ch.kind == "main"
+            ],
+            "opening_interactions": [
+                {"pair": list(ch.entity_ids), "param_name": ch.param_name}
+                for ch in channel_schema
+                if ch.kind == "interaction"
+            ],
+            "coupling_channels": [
+                {"neighbor_room": ch.entity_ids[0], "param_name": ch.param_name}
+                for ch in channel_schema
+                if ch.kind == "coupling"
+            ],
+            "fit_info": fit_info,
+            "val_mae_c": val_mae,
+            "test_mae_c": test_mae,
+            "fit_source": fit_source,
+            "n_rows": n_rows,
+        }
+        rooms_deployed.append(room_name)
+        logger.info(
+            "rc-model-refit: room %s honest held-out test MAE (retrained on "
+            "train+val, NEVER used for any deploy decision) - val_mae_c=%.3f "
+            "test_mae_c=%s source=%s (n_rows=%d, window_days=%d)",
+            room_name,
+            val_mae,
+            f"{test_mae:.3f}" if test_mae is not None else "n/a",
+            fit_source,
+            n_rows,
+            window_days,
+        )
+        logger.debug(
+            "rc-model-refit: room %s - done in %.1fs total",
+            room_name,
+            _time.monotonic() - _t_room,
+        )
+
+    if not any_scored:
+        logger.error("rc-model-refit: no room produced a usable held-out validation split")
+        return None
+
+    deployed = bool(rooms_deployed)
+    if deployed:
+        deployed = await save_json_blob(
+            emhass_conf,
+            "rc_model_params.json",
+            {
+                "rooms": rooms_out,
+                "room_temp_mae_c": {name: r["val_mae_c"] for name, r in rooms_out.items()},
+                "source": "auto-tune" if warm_start_from is not None else "auto-refit",
+                "refit_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+                "window_days": window_days,
+            },
+            logger,
+            keep_previous=True,
+        )
+        # Informational (and, when rc_model_coupling_source=auto_dispatch,
+        # dispatch-consumed - see utils.py::_append_room_thermal_loads)
+        # physically-scaled conductance for every declared coupled pair
+        # this round actually fitted a coupling channel for - see
+        # _build_rc_model_coupling_blob's own docstring for the unit
+        # derivation.
+        coupling_blob = _build_rc_model_coupling_blob(rooms_out, neighbor_map, optim_conf, dt_h)
+        if coupling_blob["pairs"]:
+            await save_json_blob(
+                emhass_conf, "rc_model_coupling.json", coupling_blob, logger, keep_previous=True
+            )
+
+    result = {
+        "deployed": deployed,
+        "max_mae_c": max_mae,
+        "window_days": window_days,
+        "n_rooms": len(room_entity_map),
+        "rooms_deployed": rooms_deployed,
+        "room_temp_mae_c": room_val_mae,
+        "room_temp_test_mae_c": room_test_mae,
+        "room_electric_mae_w": room_electric_mae,
+        "room_gas_mae_m3": room_gas_mae,
+        "fit_source": room_fit_source,
+        "n_rows": room_n_rows,
+        "room_temp_test_plot_df": room_temp_test_plot_df,
+        "electric_test_plot_df": electric_test_plot_df,
+        "gas_test_plot_df": gas_test_plot_df,
+    }
+    logger.info(
+        "rc-model-refit: refit round complete - %d/%d room(s) deployed this round "
+        "(window_days=%d)",
+        len(rooms_deployed),
+        len(room_entity_map),
+        window_days,
+    )
+    return result
+
+
+async def refit_rc_model(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Refit the thermal-mass physics model against fresh Home Assistant
+    history and deploy it for dispatch (heatpump_dispatch_model=rc_model)
+    to use.
+
+    Thin wrapper around _run_rc_model_refit's own shared body -
+    warm_start_from=None: every fit in the chain uses the usual 3-restart
+    hedge. See tune_rc_model for the cheaper, warm-started sibling.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :return: A summary dict for the web UI, or None when disabled/failed
+    :rtype: dict | None
+    """
+    return await _run_rc_model_refit(input_data_dict, logger, warm_start_from=None)
+
+
+async def tune_rc_model(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Cheaper sibling of refit_rc_model: warm-starts every fit in the
+    chain from the currently-deployed rc_model_params.json instead of the
+    usual 3-restart (default/fast/slow) hedge, collapsing each fit down to
+    a single restart seeded at the current parameters.
+
+    Same optim_conf prerequisites as refit_rc_model (rc_model_refit_enabled,
+    use_influxdb, a configured heatpump_room_temp_sensors entry) and the
+    same rc_model_refit_max_mae_c deploy gate - tuning has identical
+    prerequisites to refitting, no separate enable flag, matching
+    tune_arx_model's own precedent. Forwards a per-room {room_name: raw
+    persisted params dict} map from whatever's currently deployed - a room
+    with no entry yet (never successfully fit before) falls back to a
+    full, non-warm-started fit for that room only, other rooms are
+    unaffected (see _run_rc_model_refit's own warm_start_from docstring).
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :return: A summary dict for the web UI, or None when disabled/failed
+    :rtype: dict | None
+    """
+    emhass_conf = input_data_dict["emhass_conf"]
+    fitted = await load_json_blob(emhass_conf, "rc_model_params.json", logger, default=None)
+    rooms_prev = (fitted or {}).get("rooms") or {}
+    warm_start_from: dict[str, dict[str, float]] = {
+        room_name: room_blob["params"]
+        for room_name, room_blob in rooms_prev.items()
+        if (room_blob or {}).get("params")
+    }
+    if not rooms_prev:
+        logger.info(
+            "rc-model-tune: no currently-deployed model found - falling back to a full refit "
+            "(nothing to warm-start from on any room's very first fit)."
+        )
+    return await _run_rc_model_refit(input_data_dict, logger, warm_start_from=warm_start_from or None)
+
+
+async def refit_enabled_thermal_models(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    on_model_done: Callable[[str, dict | None], Awaitable[None]] | None = None,
+) -> dict | None:
+    """Refit whichever of the heat pump thermal models are actually
+    enabled - rc-model-refit (rc_model_refit_enabled) and arx-model-refit
+    (arx_model_refit_enabled) - in one call.
+
+    A convenience action for the common case of using exactly one of these
+    models (or wanting all configured ones refit together on the same
+    schedule): a single button/automation works regardless of which model(s)
+    are turned on, instead of needing to know and wire up one automation per
+    model. Each individual action above still exists standalone for anyone
+    who wants independent refit schedules per model.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :param on_model_done: optional callback awaited right after each
+        ENABLED model's own refit call returns (with that model's key and
+        its result, which may be None on a clean failure) - lets a caller
+        (web_server.py) persist/render progress incrementally, so a model
+        that already finished isn't lost if a LATER model's refit crashes
+        the whole process before this function ever returns. Never called
+        for a model that isn't enabled, or for one the round never reached
+        because an earlier step crashed first.
+    :type on_model_done: Callable[[str, dict | None], Awaitable[None]] | None
+    :return: {model_key: result_dict_or_None} for every model whose own
+        _enabled flag is set, or None if none are enabled.
+    :rtype: dict | None
+    """
+    optim_conf = input_data_dict["optim_conf"]
+    results: dict[str, dict | None] = {}
+
+    if optim_conf.get("rc_model_refit_enabled", False):
+        results["rc_model"] = await refit_rc_model(input_data_dict, logger)
+        if on_model_done is not None:
+            await on_model_done("rc_model", results["rc_model"])
+    if optim_conf.get("arx_model_refit_enabled", False):
+        results["arx_model"] = await refit_arx_model(input_data_dict, logger)
+        if on_model_done is not None:
+            await on_model_done("arx_model", results["arx_model"])
+
+    if not results:
+        logger.warning(
+            "thermal-models-refit: neither rc_model_refit_enabled nor "
+            "arx_model_refit_enabled is turned on - nothing to refit."
+        )
+        return None
+    return results
+
+
+async def tune_enabled_thermal_models(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    on_model_done: Callable[[str, dict | None], Awaitable[None]] | None = None,
+) -> dict | None:
+    """Tune whichever thermal model(s) actually have a tunable-hyperparameter
+    or warm-startable surface AND are enabled - the ARX model (a
+    forgetting_factor x ridge grid search) and rc-model (a warm-started,
+    cheaper-than-refit re-fit - see tune_rc_model). Both gated on the SAME
+    flag tuning shares with their own refit (tuning has identical
+    prerequisites to refitting, no separate config flag). Structured as a
+    fan-out (not a direct call), mirroring refit_enabled_thermal_models, so
+    a future tunable model slots in the same way.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :param on_model_done: optional callback awaited right after each
+        ENABLED model's own tune call returns - see
+        refit_enabled_thermal_models's own on_model_done docstring for why.
+    :type on_model_done: Callable[[str, dict | None], Awaitable[None]] | None
+    :return: {model_key: result_dict_or_None} for every tunable model whose
+        own _enabled flag is set, or None if none are enabled.
+    :rtype: dict | None
+    """
+    optim_conf = input_data_dict["optim_conf"]
+    results: dict[str, dict | None] = {}
+
+    if optim_conf.get("rc_model_refit_enabled", False):
+        results["rc_model"] = await tune_rc_model(input_data_dict, logger)
+        if on_model_done is not None:
+            await on_model_done("rc_model", results["rc_model"])
+    if optim_conf.get("arx_model_refit_enabled", False):
+        results["arx_model"] = await tune_arx_model(input_data_dict, logger)
+        if on_model_done is not None:
+            await on_model_done("arx_model", results["arx_model"])
+
+    if not results:
+        logger.warning("thermal-models-tune called but no tunable thermal model is enabled")
+        return None
+    return results
+
+
+def _split_rooms_by_time(
+    dfs: dict[str, pd.DataFrame], split1, split2
+) -> tuple[dict, dict, dict]:
+    """Chronological train/val/test split of a {room_name: df} mapping on
+    shared timestamp boundaries - shared by refit_arx_model's own main val
+    split and any future hyperparameter search reusing the same data."""
+    return (
+        {n: d[d.index < split1] for n, d in dfs.items()},
+        {n: d[(d.index >= split1) & (d.index < split2)] for n, d in dfs.items()},
+        {n: d[d.index >= split2] for n, d in dfs.items()},
+    )
+
+
+def _open_loop_windows(n_total: int, horizon_steps: int) -> list[tuple[int, int]]:
+    """Non-overlapping [start, end) row ranges of length horizon_steps
+    spanning a holdout series of n_total rows - shared by _make_arx_model_scorer
+    and the physics-baseline comparison in refit_arx_model so all ARX-model
+    scoring uses an identical, consistent windowing. Drops a short trailing
+    remainder (< half a horizon) rather than scoring it as its own tiny,
+    noisy window. Degrades to a single [0, n_total) window when
+    n_total <= horizon_steps.
+    """
+    windows = [
+        (start, min(start + horizon_steps, n_total)) for start in range(0, n_total, horizon_steps)
+    ]
+    if len(windows) > 1 and (windows[-1][1] - windows[-1][0]) < horizon_steps / 2:
+        windows.pop()
+    return windows
+
+
+def _make_arx_model_scorer(electric_only: bool, neighbor_map, horizon_steps: int):
+    """Returns a _fit_and_score(model, df_house_fit, rooms_fit, df_house_eval,
+    rooms_eval, collect_series=False) -> dict closure bound to this call's
+    electric_only/neighbor_map/horizon_steps - fits model on the fit split,
+    then scores it open-loop (via _open_loop_windows) on the eval split.
+    This is the correctness-sensitive core (open-loop windowing, per-room
+    MAE, residual-std) that must not be duplicated elsewhere.
+    """
+    from emhass.thermal.arx_model import ArxModel
+
+    def _fit_and_score(
+        model: ArxModel,
+        df_house_fit: pd.DataFrame,
+        rooms_fit: dict[str, pd.DataFrame],
+        df_house_eval: pd.DataFrame,
+        rooms_eval: dict[str, pd.DataFrame],
+        collect_series: bool = False,
+    ) -> dict:
+        model.fit(
+            df_house_fit,
+            rooms_fit,
+            df_house_fit["electric_power"].to_numpy(),
+            None if electric_only else df_house_fit["gas_consumption"].to_numpy(),
+            neighbor_map,
+        )
+        elec_residual_chunks = []
+        gas_residual_chunks = []
+        room_residual_chunks: dict[str, list] = {name: [] for name in rooms_eval}
+        room_pred_chunks: dict[str, list] = (
+            {name: [] for name in rooms_eval} if collect_series else {}
+        )
+        room_actual_chunks: dict[str, list] = (
+            {name: [] for name in rooms_eval} if collect_series else {}
+        )
+        elec_pred_chunks: list = []
+        elec_actual_chunks: list = []
+        gas_pred_chunks: list = []
+        gas_actual_chunks: list = []
+        for start, end in _open_loop_windows(len(df_house_eval), horizon_steps):
+            chunk_house = df_house_eval.iloc[start:end]
+            chunk_rooms = {name: df.iloc[start:end] for name, df in rooms_eval.items()}
+            initial_states = {
+                name: float(df["room_temp"].iloc[0]) for name, df in chunk_rooms.items() if len(df)
+            }
+            pred = model.predict_recursive(chunk_house, chunk_rooms, initial_states)
+            elec_residual_chunks.append(
+                pred["electric_power"] - chunk_house["electric_power"].to_numpy()
+            )
+            if not electric_only:
+                gas_residual_chunks.append(
+                    pred["gas_consumption"] - chunk_house["gas_consumption"].to_numpy()
+                )
+            if collect_series:
+                elec_pred_chunks.append(pd.Series(pred["electric_power"], index=chunk_house.index))
+                elec_actual_chunks.append(chunk_house["electric_power"])
+                if not electric_only:
+                    gas_pred_chunks.append(pd.Series(pred["gas_consumption"], index=chunk_house.index))
+                    gas_actual_chunks.append(chunk_house["gas_consumption"])
+            for name, df_h in chunk_rooms.items():
+                if not len(df_h) or name not in pred["room_temp"]:
+                    continue
+                room_residual_chunks[name].append(pred["room_temp"][name] - df_h["room_temp"].to_numpy())
+                if collect_series:
+                    room_pred_chunks[name].append(
+                        pd.Series(pred["room_temp"][name], index=df_h.index)
+                    )
+                    room_actual_chunks[name].append(df_h["room_temp"])
+
+        scores = {
+            "electric_mae_w": float(np.mean(np.abs(np.concatenate(elec_residual_chunks)))),
+        }
+        if not electric_only:
+            scores["gas_mae_m3"] = float(np.mean(np.abs(np.concatenate(gas_residual_chunks))))
+        room_maes = {}
+        room_residual_stds = {}
+        for name, chunks in room_residual_chunks.items():
+            if not chunks:
+                continue
+            residuals = np.concatenate(chunks)
+            room_maes[name] = float(np.mean(np.abs(residuals)))
+            room_residual_stds[name] = float(np.std(residuals))
+        scores["room_temp_mae_c"] = room_maes
+        scores["room_temp_residual_std_c"] = room_residual_stds
+        if collect_series:
+            scores["room_temp_pred_series"] = {
+                name: pd.concat(chunks).sort_index()
+                for name, chunks in room_pred_chunks.items()
+                if chunks
+            }
+            scores["room_temp_actual_test_series"] = {
+                name: pd.concat(chunks).sort_index()
+                for name, chunks in room_actual_chunks.items()
+                if chunks
+            }
+            scores["electric_pred_series"] = pd.concat(elec_pred_chunks).sort_index()
+            scores["electric_actual_test_series"] = pd.concat(elec_actual_chunks).sort_index()
+            if not electric_only:
+                scores["gas_pred_series"] = pd.concat(gas_pred_chunks).sort_index()
+                scores["gas_actual_test_series"] = pd.concat(gas_actual_chunks).sort_index()
+        return scores
+
+    return _fit_and_score
+
+
+async def _prepare_arx_model_fit_data(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Data-preparation preamble for refit_arx_model: config/sensor
+    validation, historical data retrieval, per-room dataframe construction,
+    and the 70/15/15 chronological train/val/test split.
+
+    Scoped-down from the fork's own version in this port: does not attempt
+    opening/blind retroactive EM-relabeling or the HA opening-confirmation
+    loop (both not ported yet) - window_entity_map/door_entity_map/
+    infer_additional_opening/infer_additional_blind are still resolved and
+    returned (so the shape matches, and a room's real window/door/blind
+    history still flows into opening_open/door_open/blind_position columns
+    below when configured), but nothing here attempts to INFER those
+    signals for a room with no sensor at all.
+
+    :return: None on disabled/misconfigured/insufficient data (already
+        logged), else a dict with electric_only, df_raw, dfs_by_room,
+        neighbor_map, forgetting_factor, ridge, dt_hours, n_rows,
+        window_days, horizon_steps, split1, split2, df_house_train,
+        df_house_val, df_house_test, window_entity_map, door_entity_map,
+        blind_entity_map, infer_additional_opening, infer_additional_blind.
+    :rtype: dict | None
+    """
+    optim_conf = input_data_dict["optim_conf"]
+    retrieve_hass_conf = input_data_dict["retrieve_hass_conf"]
+    rh = input_data_dict["rh"]
+
+    if not optim_conf.get("arx_model_refit_enabled", False):
+        logger.debug("arx-model-refit: disabled (arx_model_refit_enabled=False)")
+        return None
+    if not retrieve_hass_conf.get("use_influxdb", False):
+        logger.error(
+            "arx-model-refit: use_influxdb is not enabled. The refit window "
+            "(arx_model_refit_window_days) is normally far longer than Home "
+            "Assistant's own recorder retention - configure InfluxDB rather than risk "
+            "silently fitting on a truncated REST window."
+        )
+        return None
+
+    electric_only = not str(retrieve_hass_conf.get("heatpump_gas_meter_sensor", "") or "").strip()
+
+    sensor_map: dict[str, str] = {}
+    for conf_key in _ARX_MODEL_REQUIRED_SENSORS:
+        entity_id = retrieve_hass_conf.get(conf_key, "")
+        if not entity_id:
+            logger.error("arx-model-refit: %s is not configured", conf_key)
+            return None
+        sensor_map[entity_id] = _ARX_MODEL_SENSOR_COLUMN_MAP[conf_key]
+    for conf_key, column in _ARX_MODEL_SENSOR_COLUMN_MAP.items():
+        if conf_key in _ARX_MODEL_REQUIRED_SENSORS:
+            continue
+        entity_id = retrieve_hass_conf.get(conf_key, "")
+        if entity_id:
+            sensor_map[entity_id] = column
+        else:
+            logger.warning(
+                "arx-model-refit: %s is not configured - '%s' will use its "
+                "static default for this refit.",
+                conf_key,
+                column,
+            )
+    if not electric_only:
+        gas_entity = retrieve_hass_conf.get("heatpump_gas_meter_sensor", "")
+        sensor_map[gas_entity] = "gas_consumption"
+
+    room_entity_map = _resolve_room_temp_entity_map(optim_conf, retrieve_hass_conf)
+    if not room_entity_map:
+        logger.error(
+            "arx-model-refit: no rooms with a configured heatpump_room_temp_sensors entry"
+        )
+        return None
+
+    blind_entity_map = _resolve_room_blind_entity_map(optim_conf, retrieve_hass_conf)
+    window_entity_map = _resolve_room_window_entity_map(optim_conf, retrieve_hass_conf)
+    door_entity_map = _resolve_room_door_entity_map(optim_conf, retrieve_hass_conf)
+
+    _infer_additional_room_names = [
+        str(n).strip() for n in (optim_conf.get("heatpump_room_names", []) or [])
+    ]
+    _opening_infer_additional_list = optim_conf.get("heatpump_room_opening_infer_additional", []) or []
+    _blind_infer_additional_list = optim_conf.get("heatpump_room_blind_infer_additional", []) or []
+    infer_additional_opening = {
+        name: bool(_opening_infer_additional_list[i])
+        for i, name in enumerate(_infer_additional_room_names)
+        if name and i < len(_opening_infer_additional_list)
+    }
+    infer_additional_blind = {
+        name: bool(_blind_infer_additional_list[i])
+        for i, name in enumerate(_infer_additional_room_names)
+        if name and i < len(_blind_infer_additional_list)
+    }
+
+    window_days = int(
+        optim_conf.get("arx_model_refit_window_days", "") or optim_conf.get("heatpump_refit_window_days", 180)
+    )
+    days_list = utils.get_days_list(window_days)
+    all_entities = list(
+        dict.fromkeys(
+            [
+                *sensor_map.keys(),
+                *room_entity_map.values(),
+                *blind_entity_map.values(),
+                *window_entity_map.values(),
+                *door_entity_map.values(),
+            ]
+        )
+    )
+    if not await rh.get_data(days_list, all_entities):
+        logger.error("arx-model-refit: failed to retrieve history from Home Assistant/InfluxDB")
+        return None
+
+    df_raw = rh.df_final.rename(columns=sensor_map)
+    df_raw = df_raw.loc[:, ~df_raw.columns.duplicated()]
+    df_raw = await _fill_missing_weather_from_open_meteo(
+        df_raw,
+        retrieve_hass_conf,
+        days_list,
+        {"outdoor_temp", "wind_speed", "dni", "dhi"},
+        input_data_dict["fcst"],
+        logger,
+    )
+    required_cols = ["electric_power", "heatpump_duty"]
+    if not electric_only:
+        required_cols.append("gas_consumption")
+    missing = [c for c in required_cols if c not in df_raw.columns]
+    if missing:
+        logger.error(
+            "arx-model-refit: no data retrieved for required column(s): %s",
+            ", ".join(missing),
+        )
+        return None
+    df_raw = df_raw.dropna(subset=required_cols)
+    n_rows = len(df_raw)
+    if n_rows < _ARX_MODEL_MIN_ROWS:
+        logger.error(
+            "arx-model-refit: only %d complete data points retrieved over %d "
+            "days (need at least %d) - aborting rather than fitting on too little data.",
+            n_rows,
+            window_days,
+            _ARX_MODEL_MIN_ROWS,
+        )
+        return None
+
+    from emhass.thermal.thermal_mass_physics import _infer_timestep_hours
+
+    dt_hours = _infer_timestep_hours(df_raw.index)
+    df_raw["electric_power"] = utils.resolve_incremental_series(
+        df_raw["electric_power"], "electric_power", logger, rate_dt_hours=dt_hours
+    )
+    if not electric_only:
+        df_raw["gas_consumption"] = utils.resolve_incremental_series(
+            df_raw["gas_consumption"], "gas_consumption", logger
+        )
+
+    # No P_deferrable dispatch history exists to compute a real per-room/
+    # aggregate duty for training - fall back to the single whole-house
+    # heatpump_duty column for both each room's own duty and the shared
+    # group_duty confound-control feature. An explicit, accepted v1 limitation.
+    df_raw = df_raw.assign(group_duty=df_raw["heatpump_duty"])
+
+    solar_angles = Forecast.compute_solar_angles(
+        df_raw,
+        latitude=float(retrieve_hass_conf["Latitude"]),
+        longitude=float(retrieve_hass_conf["Longitude"]),
+    )
+    alt_rad = np.radians(solar_angles["solar_elevation"].to_numpy(dtype=float))
+    az_rad = np.radians(solar_angles["solar_azimuth"].to_numpy(dtype=float))
+    df_raw["sun_alt_sin"] = np.sin(alt_rad)
+    df_raw["sun_az_sin"] = np.sin(az_rad)
+    df_raw["sun_az_cos"] = np.cos(az_rad)
+
+    dfs_by_room: dict[str, pd.DataFrame] = {}
+    for name, entity_id in room_entity_map.items():
+        if entity_id not in rh.df_final.columns:
+            logger.warning(
+                "arx-model-refit: no data retrieved for room %s (%s) - skipped.",
+                name,
+                entity_id,
+            )
+            continue
+        df_room = df_raw.assign(room_temp=rh.df_final[entity_id].reindex(df_raw.index))
+        blind_entity_id = blind_entity_map.get(name)
+        if blind_entity_id and blind_entity_id in rh.df_final.columns:
+            df_room = df_room.assign(
+                blind_position=rh.df_final[blind_entity_id].reindex(df_raw.index)
+            )
+
+        window_entity_id = window_entity_map.get(name)
+        door_entity_id = door_entity_map.get(name)
+        opening_series = None
+        if window_entity_id and window_entity_id in rh.df_final.columns:
+            opening_series = (
+                rh.df_final[window_entity_id].reindex(df_raw.index) >= 0.5
+            ).astype(float)
+        if door_entity_id and door_entity_id in rh.df_final.columns:
+            door_series = (rh.df_final[door_entity_id].reindex(df_raw.index) >= 0.5).astype(float)
+            opening_series = (
+                door_series if opening_series is None else np.maximum(opening_series, door_series)
+            )
+            df_room = df_room.assign(door_open=door_series)
+        if opening_series is not None:
+            df_room = df_room.assign(opening_open=opening_series)
+
+        df_room = df_room.dropna(subset=["room_temp"])
+        if len(df_room) < _ARX_MODEL_MIN_ROWS:
+            logger.warning(
+                "arx-model-refit: room %s has only %d complete temperature "
+                "data points (need at least %d) - skipped.",
+                name,
+                len(df_room),
+                _ARX_MODEL_MIN_ROWS,
+            )
+            continue
+        dfs_by_room[name] = df_room
+
+    if not dfs_by_room:
+        logger.error("arx-model-refit: no room has enough temperature history to fit")
+        return None
+
+    if optim_conf.get("arx_model_coupling_enabled", True):
+        neighbor_map = {
+            name: [n for n in neighbors if n in dfs_by_room]
+            for name, neighbors in _parse_room_neighbor_map(optim_conf).items()
+            if name in dfs_by_room
+        }
+    else:
+        neighbor_map = dict.fromkeys(dfs_by_room, [])
+
+    forgetting_factor = float(optim_conf.get("arx_model_forgetting_factor", 0.995))
+    ridge = float(optim_conf.get("arx_model_ridge", 10.0))
+
+    i_train_end = max(1, int(round(n_rows * 0.70)))
+    i_val_end = max(i_train_end + 1, int(round(n_rows * 0.85)))
+    split1, split2 = df_raw.index[i_train_end], df_raw.index[min(i_val_end, n_rows - 1)]
+    df_house_train = df_raw[df_raw.index < split1]
+    df_house_val = df_raw[(df_raw.index >= split1) & (df_raw.index < split2)]
+    df_house_test = df_raw[df_raw.index >= split2]
+    if len(df_house_val) < 10:
+        logger.error(
+            "arx-model-refit: too few validation rows (%d) after a 70/15/15 "
+            "chronological split of %d rows - aborting.",
+            len(df_house_val),
+            n_rows,
+        )
+        return None
+
+    delta_forecast = optim_conf.get("delta_forecast_daily", pd.Timedelta(days=1))
+    if isinstance(delta_forecast, (int, float)):
+        delta_forecast = pd.Timedelta(days=delta_forecast)
+    horizon_steps = max(1, int(round(delta_forecast / pd.Timedelta(hours=dt_hours))))
+
+    return {
+        "electric_only": electric_only,
+        "df_raw": df_raw,
+        "dfs_by_room": dfs_by_room,
+        "neighbor_map": neighbor_map,
+        "forgetting_factor": forgetting_factor,
+        "ridge": ridge,
+        "dt_hours": dt_hours,
+        "n_rows": n_rows,
+        "window_days": window_days,
+        "horizon_steps": horizon_steps,
+        "split1": split1,
+        "split2": split2,
+        "df_house_train": df_house_train,
+        "df_house_val": df_house_val,
+        "df_house_test": df_house_test,
+        "window_entity_map": window_entity_map,
+        "door_entity_map": door_entity_map,
+        "blind_entity_map": blind_entity_map,
+        "infer_additional_opening": infer_additional_opening,
+        "infer_additional_blind": infer_additional_blind,
+    }
+
+
+def _timestep_index_from_timestamp(
+    ts: pd.Timestamp, horizon_start: pd.Timestamp, time_step: pd.Timedelta
+) -> int:
+    """Convert an absolute timestamp into a timestep index relative to
+    horizon_start (the first timestamp of this solve's forecast horizon),
+    clamped at 0. Used to re-express a persisted manual-load commitment
+    (an absolute committed_start_iso) in the relative indexing that
+    start_timesteps_of_each_deferrable_load/end_timesteps_of_each_deferrable_load
+    expect - necessary on every re-solve since the horizon rolls forward.
+    """
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(UTC)
+    else:
+        ts = ts.tz_convert(UTC)
+    hs = horizon_start
+    if hs.tzinfo is None:
+        hs = hs.tz_localize(UTC)
+    else:
+        hs = hs.tz_convert(UTC)
+    return max(0, int(round((ts - hs) / time_step)))
+
+
+def _next_deadline_timestamp(deadline_hour: str, horizon_start: pd.Timestamp) -> pd.Timestamp | None:
+    """Resolve a "HH:MM" deadline into the next absolute occurrence at/after
+    horizon_start (today's date at that time, or tomorrow's if today's has
+    already passed). Returns None for an unset/unparseable deadline.
+    """
+    try:
+        hour_str, minute_str = str(deadline_hour).split(":")[:2]
+        hour, minute = int(hour_str), int(minute_str)
+    except (ValueError, AttributeError):
+        return None
+    candidate = horizon_start.normalize() + pd.Timedelta(hours=hour, minutes=minute)
+    if candidate <= horizon_start:
+        candidate += pd.Timedelta(days=1)
+    return candidate
+
+
+async def _apply_manual_load_runtime_overrides(input_data_dict: dict, logger: logging.Logger) -> None:
+    """Live per-cycle handling for manually-committed loads (washer/dishwasher
+    with only a physical delay-start timer, see manual_load_enabled): reads
+    each load's "ready" input_boolean and optional confirmation power sensor
+    via a direct RetrieveHass.get_current_state() REST call (deliberately not
+    routed through use_influxdb - a current-value lookup is the wrong fit for
+    a historical-data backend, and depends on the user's InfluxDB integration
+    actually recording that entity's domain, which many setups don't for
+    input_boolean/switch helpers), manages the persisted commitment
+    (data/manual_load_commitments.json) lifecycle, and mutates optim_conf's
+    runtime-only deferrable-load keys (operating_hours_of_each_deferrable_load /
+    start_timesteps_of_each_deferrable_load / end_timesteps_of_each_deferrable_load)
+    in place.
+
+    A load with an existing future commitment is pinned to the exact window
+    already shown to the user - a re-optimization must never move it. A load
+    that's ready but not yet committed gets a flexible window (optionally
+    bounded by manual_load_deadline_hour) so the solver can find one; the
+    actual chosen start is persisted as a new commitment after the solve (see
+    _maybe_record_manual_load_commitments in publish_data).
+    """
+    params = input_data_dict["params"]
+    optim_conf = params.get("optim_conf", {})
+    passed_data = params.get("passed_data", {})
+    manual_load_indices = passed_data.get("manual_load_indices", {})
+    if not manual_load_indices:
+        return
+
+    fcst = input_data_dict.get("fcst")
+    forecast_dates = getattr(fcst, "forecast_dates", None) if fcst is not None else None
+    if forecast_dates is None or len(forecast_dates) == 0:
+        return
+    horizon_start = forecast_dates[0]
+    horizon_len = len(forecast_dates)
+
+    time_step = params.get("retrieve_hass_conf", {}).get(
+        "optimization_time_step", pd.to_timedelta(30, "min")
+    )
+    if isinstance(time_step, int | float):
+        time_step = pd.to_timedelta(time_step, "minutes")
+    step_hours = time_step / pd.Timedelta(hours=1)
+    if step_hours <= 0:
+        return
+
+    rh = input_data_dict["rh"]
+
+    emhass_conf = input_data_dict["emhass_conf"]
+    commitments = await load_json_blob(
+        emhass_conf, "manual_load_commitments.json", logger, default={}
+    )
+    if not isinstance(commitments, dict):
+        commitments = {}
+    commitments_changed = False
+
+    num_def_loads = optim_conf.get("number_of_deferrable_loads", 0)
+    op_hours = optim_conf.setdefault(
+        "operating_hours_of_each_deferrable_load", [0] * num_def_loads
+    )
+    start_ts_list = optim_conf.setdefault(
+        "start_timesteps_of_each_deferrable_load", [0] * num_def_loads
+    )
+    end_ts_list = optim_conf.setdefault(
+        "end_timesteps_of_each_deferrable_load", [0] * num_def_loads
+    )
+
+    now = pd.Timestamp.now(tz=UTC)
+    for name, load_info in manual_load_indices.items():
+        k = load_info["k"]
+        if k >= len(op_hours):
+            continue
+
+        commitment = commitments.get(name)
+        committed_start = None
+        if isinstance(commitment, dict) and commitment.get("committed_start_iso"):
+            try:
+                committed_start = pd.Timestamp(commitment["committed_start_iso"])
+                committed_start = (
+                    committed_start.tz_localize(UTC)
+                    if committed_start.tzinfo is None
+                    else committed_start.tz_convert(UTC)
+                )
+            except (ValueError, TypeError):
+                committed_start = None
+
+        # --- Clear a commitment once it's actually satisfied ---
+        if committed_start is not None:
+            duration_h = float(load_info.get("duration_hours", 0.0) or 0.0)
+            confirm_sensor = load_info.get("confirm_power_sensor", "")
+            cleared = False
+            if confirm_sensor:
+                confirm_value = await rh.get_current_state(confirm_sensor)
+                nominal_power = float(load_info.get("nominal_power", 0.0) or 0.0)
+                threshold = max(0.1 * nominal_power, 20.0)
+                if confirm_value is not None and confirm_value >= threshold:
+                    cleared = True
+                    logger.info(
+                        "Manual load '%s' confirmed running via %s, clearing commitment",
+                        name,
+                        confirm_sensor,
+                    )
+            else:
+                # No confirmation sensor available: fall back to a best-effort
+                # clear once the committed window plus its duration has fully
+                # elapsed (a small grace period absorbs clock/round-trip skew).
+                elapsed_deadline = (
+                    committed_start + pd.Timedelta(hours=duration_h) + pd.Timedelta(minutes=15)
+                )
+                if now >= elapsed_deadline:
+                    cleared = True
+                    logger.info(
+                        "Manual load '%s' commitment window elapsed with no confirmation sensor, "
+                        "clearing (best-effort)",
+                        name,
+                    )
+            if cleared:
+                del commitments[name]
+                commitments_changed = True
+                committed_start = None
+
+        # --- Apply this cycle's runtime overrides ---
+        ready = await rh.get_current_state(load_info.get("ready_sensor", "")) == 1.0
+        commitment_idx = None
+        if committed_start is not None:
+            commitment_idx = _timestep_index_from_timestamp(committed_start, horizon_start, time_step)
+            if commitment_idx >= horizon_len:
+                commitment_idx = None  # commitment is beyond this solve's horizon
+
+        if not ready and commitment_idx is None:
+            op_hours[k] = 0
+            start_ts_list[k] = 0
+            end_ts_list[k] = 0
+            continue
+
+        nominal_power_field = optim_conf.get("nominal_power_of_deferrable_loads", [])
+        is_sequence = k < len(nominal_power_field) and isinstance(nominal_power_field[k], list)
+        if is_sequence:
+            # A learned power profile (e.g. WashData) was resolved for this
+            # load this cycle - see _resolve_load_profiles, which runs
+            # before this function and already mutated
+            # optim_conf["nominal_power_of_deferrable_loads"][k] into a list.
+            # The exact-pin mechanism requires end - start == sequence_length
+            # exactly for only one candidate start offset to stay feasible,
+            # so duration_steps must come from the resolved sequence's own
+            # length, not the load's flat operating-hours fallback below.
+            sequence_length = len(nominal_power_field[k])
+            duration_steps = max(1, sequence_length)
+            op_hours[k] = sequence_length  # a step count, not hours - matches the
+            # convention _normalize_deferrable_load_categories already uses
+            # for program_based loads.
+        else:
+            duration_h = float(load_info.get("duration_hours", 0.0) or 0.0)
+            op_hours[k] = duration_h
+            duration_steps = max(1, ceil(duration_h / step_hours))
+
+        if commitment_idx is not None:
+            start_ts_list[k] = commitment_idx
+            end_ts_list[k] = commitment_idx + duration_steps
+        else:
+            start_ts_list[k] = 0
+            deadline_hour = load_info.get("deadline_hour", "")
+            deadline_ts = _next_deadline_timestamp(deadline_hour, horizon_start) if deadline_hour else None
+            end_ts_list[k] = (
+                _timestep_index_from_timestamp(deadline_ts, horizon_start, time_step)
+                if deadline_ts is not None
+                else 0
+            )
+
+    optim_conf["operating_hours_of_each_deferrable_load"] = op_hours
+    optim_conf["start_timesteps_of_each_deferrable_load"] = start_ts_list
+    optim_conf["end_timesteps_of_each_deferrable_load"] = end_ts_list
+
+    if commitments_changed:
+        await save_json_blob(emhass_conf, "manual_load_commitments.json", commitments, logger)
+
+
+def _build_room_blind_positions(input_data_dict: dict, logger: logging.Logger) -> list | None:
+    """Build the per-load room_blind_positions override list from live HA
+    sensor data (heatpump_room_blind_sensors). Returns None if no rooms are
+    in use, otherwise a list of length number_of_deferrable_loads with None
+    everywhere except room indices, where it holds the latest real sensor
+    value (clipped to [0,1] - a raw HA cover.* entity's native position is
+    often 0-100 and/or the opposite polarity, see heatpump_room_blind_sensors's
+    own param_definitions.json description; this is a defensive safety net,
+    not a fix).
+
+    Only room loads get a value - the whole-house heat pump dispatch load
+    has no window/blind concept of its own.
+    """
+    params = input_data_dict["params"]
+    optim_conf = params["optim_conf"]
+    retrieve_hass_conf = params.get("retrieve_hass_conf", {})
+    passed_data = params.get("passed_data", {})
+    room_load_indices = passed_data.get("room_load_indices", {})
+    if not room_load_indices:
+        return None
+
+    num_def_loads = optim_conf.get("number_of_deferrable_loads", 0)
+    room_blind_positions: list = [None] * num_def_loads
+    rh = input_data_dict["rh"]
+    df_final = getattr(rh, "df_final", None)
+    if df_final is None:
+        return room_blind_positions
+
+    def _latest_sensor_value(entity_id: str) -> float | None:
+        if not entity_id or entity_id not in df_final.columns:
+            return None
+        series = df_final[entity_id].dropna()
+        if series.empty:
+            return None
+        try:
+            return float(series.iloc[-1])
+        except (TypeError, ValueError):
+            return None
+
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_blind_sensors = retrieve_hass_conf.get("heatpump_room_blind_sensors", []) or []
+    for name, k in room_load_indices.items():
+        if k >= len(room_blind_positions):
+            continue
+        if name not in room_names:
+            continue
+        i = room_names.index(name)
+        entity_id = room_blind_sensors[i] if i < len(room_blind_sensors) else None
+        value = _latest_sensor_value(entity_id)
+        if value is None:
+            continue
+        if value < 0.0 or value > 1.0:
+            logger.warning(
+                "Room %s: blind position sensor value %.3f is outside [0, 1] - clipping. "
+                "See heatpump_room_blind_sensors's description for the expected 0(open)-1(closed) "
+                "convention; a raw Home Assistant cover entity likely needs normalizing first.",
+                name,
+                value,
+            )
+        room_blind_positions[k] = min(1.0, max(0.0, value))
+
+    return room_blind_positions
+
+
+async def refit_arx_model(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Refit the multi-room self-learning physics model (RLS, online-adaptive
+    linear regression predicting electric power, gas consumption, and every
+    configured room's own temperature) against fresh Home Assistant history,
+    and deploy it for live arx_model dispatch (heatpump_dispatch_model=arx_model)
+    to use.
+
+    Scoped-down from the fork's own version in this port: does not run the
+    opt-in retroactive opening/blind EM-relabeling passes or the HA
+    opening-confirmation loop (none ported yet) - a room with no real
+    window/door/blind sensor simply fits without those features, same as
+    today. The declared-neighbor coupling fit and the undeclared-neighbor
+    candidate-coupling probe are both ported and functional.
+
+    See emhass.thermal.arx_model.ArxModel for the model itself.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :return: A summary dict for the web UI, or None when disabled/failed
+    :rtype: dict | None
+    """
+    optim_conf = input_data_dict["optim_conf"]
+    emhass_conf = input_data_dict["emhass_conf"]
+
+    prep = await _prepare_arx_model_fit_data(input_data_dict, logger)
+    if prep is None:
+        return None
+    electric_only = prep["electric_only"]
+    df_raw = prep["df_raw"]
+    dfs_by_room = prep["dfs_by_room"]
+    neighbor_map = prep["neighbor_map"]
+    forgetting_factor = prep["forgetting_factor"]
+    ridge = prep["ridge"]
+    dt_hours = prep["dt_hours"]
+    n_rows = prep["n_rows"]
+    window_days = prep["window_days"]
+    horizon_steps = prep["horizon_steps"]
+    split1 = prep["split1"]
+    split2 = prep["split2"]
+    df_house_train = prep["df_house_train"]
+    df_house_val = prep["df_house_val"]
+    df_house_test = prep["df_house_test"]
+
+    from emhass.thermal.arx_model import ArxModel
+
+    rooms_train, rooms_val, rooms_test = _split_rooms_by_time(dfs_by_room, split1, split2)
+
+    _fit_and_score = _make_arx_model_scorer(electric_only, neighbor_map, horizon_steps)
+
+    def _score_physics_baseline_room_maes(rooms_eval: dict[str, pd.DataFrame]) -> dict[str, float]:
+        """What the physics/simple thermal_battery model (the fallback a
+        room takes when self-learning dispatch isn't attached) would have
+        predicted for each room's own temperature, over the SAME window/
+        starting point and the SAME open-loop windowing the self-learning
+        model is scored on above - used so a room's fitted dispatch
+        coefficients only ever get deployed where they're a genuine
+        improvement over the fallback, not just individually "good enough".
+        """
+        room_names_list = [str(n).strip() for n in (optim_conf.get("heatpump_room_names", []) or [])]
+        room_volumes_list = optim_conf.get("heatpump_room_volume", []) or []
+        room_supply_list = optim_conf.get("heatpump_room_supply_temperature", []) or []
+        room_carnot_list = optim_conf.get("heatpump_room_carnot_efficiency", []) or []
+        room_power_list = optim_conf.get("heatpump_room_nominal_power", []) or []
+
+        physics_maes: dict[str, float] = {}
+        for name, df_h in rooms_eval.items():
+            if not len(df_h) or name not in room_names_list:
+                continue
+            i = room_names_list.index(name)
+            nominal_power_w = float(room_power_list[i]) if i < len(room_power_list) else 1500.0
+            volume = float(room_volumes_list[i]) if i < len(room_volumes_list) else 15.0
+            supply_temperature = float(room_supply_list[i]) if i < len(room_supply_list) else 35.0
+            carnot_efficiency = float(room_carnot_list[i]) if i < len(room_carnot_list) else 0.4
+            residual_chunks = []
+            for start, end in _open_loop_windows(len(df_h), horizon_steps):
+                chunk = df_h.iloc[start:end]
+                try:
+                    trajectory = utils.simulate_physics_room_temperature_trajectory(
+                        initial_temp=float(chunk["room_temp"].iloc[0]),
+                        duty=chunk["heatpump_duty"].to_numpy(),
+                        outdoor_temp=chunk["outdoor_temp"].to_numpy(),
+                        nominal_power_w=nominal_power_w,
+                        dt_hours=dt_hours,
+                        volume=volume,
+                        supply_temperature=supply_temperature,
+                        carnot_efficiency=carnot_efficiency,
+                    )
+                except (ValueError, KeyError) as e:
+                    logger.warning(
+                        "arx-model-refit: could not simulate a physics baseline "
+                        "for room %s (%s) - skipping the comparison for this room.", name, e,
+                    )
+                    residual_chunks = []
+                    break
+                residual_chunks.append(trajectory - chunk["room_temp"].to_numpy())
+            if not residual_chunks:
+                continue
+            physics_maes[name] = float(np.mean(np.abs(np.concatenate(residual_chunks))))
+        return physics_maes
+
+    probe_model = ArxModel(
+        forgetting_factor=forgetting_factor, ridge=ridge, electric_only=electric_only
+    )
+    val_scores = _fit_and_score(probe_model, df_house_train, rooms_train, df_house_val, rooms_val)
+    physics_baseline_val_maes = _score_physics_baseline_room_maes(rooms_val)
+
+    max_electric_mae = float(
+        optim_conf.get("arx_model_refit_max_electric_mae_w", "")
+        or optim_conf.get("heatpump_refit_max_electric_mae_w", 150.0)
+    )
+    max_gas_mae = float(
+        optim_conf.get("arx_model_refit_max_gas_mae_m3", "")
+        or optim_conf.get("heatpump_refit_max_gas_mae_m3", 0.02)
+    )
+
+    fit_too_bad = val_scores["electric_mae_w"] > max_electric_mae
+    if not electric_only:
+        fit_too_bad = fit_too_bad or val_scores["gas_mae_m3"] > max_gas_mae
+    # Room temperature has no absolute threshold - a room's own fitted
+    # dispatch coefficients are only ever deployed (see dispatch_blob below)
+    # when they beat the physics baseline specifically, a per-room decision
+    # distinct from whether the whole refit deploys at all.
+
+    result = {
+        "electric_only": electric_only,
+        "electric_mae_w": val_scores["electric_mae_w"],
+        "max_electric_mae_w": max_electric_mae,
+        "gas_mae_m3": None if electric_only else val_scores.get("gas_mae_m3"),
+        "max_gas_mae_m3": None if electric_only else max_gas_mae,
+        "room_temp_mae_c": val_scores["room_temp_mae_c"],
+        "room_temp_residual_std_c": val_scores["room_temp_residual_std_c"],
+        "room_temp_physics_baseline_mae_c": physics_baseline_val_maes,
+        # Honest, held-out test-set report - populated below, only once the
+        # val-based gate has already decided to deploy. NEVER used to gate
+        # anything.
+        "electric_test_mae_w": None,
+        "gas_test_mae_m3": None,
+        "room_temp_test_mae_c": {},
+        "room_temp_physics_baseline_test_mae_c": {},
+        "room_temp_test_plot_df": {},
+        "electric_test_plot_df": {},
+        "gas_test_plot_df": {},
+        "rooms_using_self_learning_dispatch": [],
+        "n_rows": n_rows,
+        "n_rooms": len(dfs_by_room),
+        "window_days": window_days,
+        "candidate_couplings": [],
+    }
+    if fit_too_bad:
+        logger.error(
+            "arx-model-refit: whole-house fit quality below threshold "
+            "(electric_mae_w=%.2f, gas_mae_m3=%s) - keeping the previously deployed "
+            "model, not overwriting. Per-room temperature MAEs (self-learning vs. "
+            "physics baseline): %s vs. %s.",
+            val_scores["electric_mae_w"],
+            "n/a" if electric_only else f"{val_scores.get('gas_mae_m3'):.5f}",
+            val_scores["room_temp_mae_c"],
+            physics_baseline_val_maes,
+        )
+        result["deployed"] = False
+        return result
+
+    # Honest held-out test MAE: refit on train+val (never on test itself)
+    # and score once on the test split - reported purely for visibility,
+    # never fed back into the deploy gate or the per-room dispatch decision
+    # above (both already used val).
+    if len(df_house_test) >= 10:
+        df_house_trainval = df_raw[df_raw.index < split2]
+        rooms_trainval = {n: d[d.index < split2] for n, d in dfs_by_room.items()}
+        trainval_model = ArxModel(
+            forgetting_factor=forgetting_factor, ridge=ridge, electric_only=electric_only
+        )
+        test_scores = _fit_and_score(
+            trainval_model, df_house_trainval, rooms_trainval, df_house_test, rooms_test,
+            collect_series=True,
+        )
+        physics_baseline_test_maes = _score_physics_baseline_room_maes(rooms_test)
+        result["electric_test_mae_w"] = test_scores["electric_mae_w"]
+        if not electric_only:
+            result["gas_test_mae_m3"] = test_scores.get("gas_mae_m3")
+        result["room_temp_test_mae_c"] = test_scores["room_temp_mae_c"]
+        result["room_temp_physics_baseline_test_mae_c"] = physics_baseline_test_maes
+
+        for room_name, pred_series in test_scores.get("room_temp_pred_series", {}).items():
+            actual_train = rooms_trainval[room_name]["room_temp"]
+            actual_test = test_scores["room_temp_actual_test_series"][room_name]
+            plot_index = actual_train.index.union(actual_test.index).union(pred_series.index)
+            df_plot = pd.DataFrame(index=plot_index, columns=["train", "test", "pred"], dtype=float)
+            df_plot.loc[actual_train.index, "train"] = actual_train.to_numpy()
+            df_plot.loc[actual_test.index, "test"] = actual_test.to_numpy()
+            df_plot.loc[pred_series.index, "pred"] = pred_series.to_numpy()
+            result["room_temp_test_plot_df"][room_name] = df_plot
+
+        def _build_test_plot_df(actual_train: pd.Series, actual_test: pd.Series, pred_test: pd.Series) -> pd.DataFrame:
+            plot_index = actual_train.index.union(actual_test.index).union(pred_test.index)
+            df_plot_qty = pd.DataFrame(index=plot_index, columns=["train", "test", "pred"], dtype=float)
+            df_plot_qty.loc[actual_train.index, "train"] = actual_train.to_numpy()
+            df_plot_qty.loc[actual_test.index, "test"] = actual_test.to_numpy()
+            df_plot_qty.loc[pred_test.index, "pred"] = pred_test.to_numpy()
+            return df_plot_qty
+
+        result["electric_test_plot_df"]["house"] = _build_test_plot_df(
+            df_house_trainval["electric_power"],
+            test_scores["electric_actual_test_series"],
+            test_scores["electric_pred_series"],
+        )
+        if not electric_only:
+            result["gas_test_plot_df"]["house"] = _build_test_plot_df(
+                df_house_trainval["gas_consumption"],
+                test_scores["gas_actual_test_series"],
+                test_scores["gas_pred_series"],
+            )
+        logger.info(
+            "arx-model-refit: honest held-out test MAE (retrained on "
+            "train+val, NEVER used for any deploy decision) - electric=%.2fW "
+            "room_temp=%s vs physics %s",
+            test_scores["electric_mae_w"],
+            test_scores["room_temp_mae_c"],
+            physics_baseline_test_maes,
+        )
+    else:
+        logger.warning(
+            "arx-model-refit: too few test rows (%d) for an honest test "
+            "report - skipping (the deploy decision above is unaffected).",
+            len(df_house_test),
+        )
+
+    final_model = ArxModel(
+        forgetting_factor=forgetting_factor, ridge=ridge, electric_only=electric_only
+    )
+    final_model.fit(
+        df_raw,
+        dfs_by_room,
+        df_raw["electric_power"].to_numpy(),
+        None if electric_only else df_raw["gas_consumption"].to_numpy(),
+        neighbor_map,
+    )
+    deployed = await save_pickle_blob(
+        emhass_conf, "arx_model.pkl", final_model, logger, keep_previous=True
+    )
+    result["deployed"] = deployed
+
+    if deployed:
+        # Save the learned coupling coefficients as their own small,
+        # human-readable blob (independent of the pickled model itself) so
+        # _append_room_thermal_loads can load just this at config-build time
+        # without unpickling the whole model - only consulted at all when
+        # arx_model_coupling_source == "auto_dispatch" (default
+        # "informational" never reads this file).
+        room_names = optim_conf.get("heatpump_room_names", []) or []
+        room_volumes = optim_conf.get("heatpump_room_volume", []) or []
+        room_thermal_mass_kj_per_k = {}
+        for i, name in enumerate(room_names):
+            name = str(name).strip()
+            if not name or name not in dfs_by_room:
+                continue
+            volume = float(room_volumes[i]) if i < len(room_volumes) else 15.0
+            room_thermal_mass_kj_per_k[name] = 2400.0 * 0.88 * max(0.05, volume)
+        coupling_coefficients = final_model.coupling_coefficients_kw_per_k(
+            room_thermal_mass_kj_per_k, dt_hours
+        )
+        coupling_blob = {
+            "pairs": [
+                {"room_a": pair[0], "room_b": pair[1], "conductance_kw_per_k": g}
+                for pair, g in coupling_coefficients.items()
+            ],
+            "fitted_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+            "dt_hours": dt_hours,
+        }
+        await save_json_blob(emhass_conf, "arx_model_coupling.json", coupling_blob, logger)
+
+        # Per-room dispatch coefficients (opt-in globally, see
+        # heatpump_dispatch_model=arx_model): a small, human-readable
+        # serialization of every room's OWN fitted temperature-recurrence
+        # coefficients - utils.py::_append_room_thermal_loads loads this and
+        # attaches it to a flagged room's thermal_battery config, and
+        # optimization.py uses it as that room's actual dispatch equation.
+        #
+        # Per-room hard requirement: a room's own fitted equation is only
+        # included here when it actually beats the physics/simple model's
+        # own MAE for that same room over the same holdout window - a room
+        # that doesn't clear this bar is simply left out of "rooms" below,
+        # so utils.py::_append_room_thermal_loads treats it exactly like "no
+        # fitted model yet" and falls back to the physics/simple model.
+        dispatch_rooms = {}
+        for room_name, room_model in final_model.room_models_.items():
+            self_mae = val_scores["room_temp_mae_c"].get(room_name)
+            physics_mae = physics_baseline_val_maes.get(room_name)
+            if self_mae is None or physics_mae is None:
+                logger.warning(
+                    "arx-model-refit: room %s has no comparable holdout score "
+                    "(self-learning or physics-baseline MAE missing) - not deploying "
+                    "dispatch coefficients for this room this refit.",
+                    room_name,
+                )
+                continue
+            if self_mae >= physics_mae:
+                logger.info(
+                    "arx-model-refit: room %s's fitted model (MAE=%.3f°C) does not "
+                    "beat the physics/simple baseline (MAE=%.3f°C) for this room - dispatch stays "
+                    "on the physics/simple model, not deployed as self-learning dispatch.",
+                    room_name, self_mae, physics_mae,
+                )
+                continue
+            dispatch_rooms[room_name] = {
+                "feature_names": list(room_model.feature_names),
+                "theta": [float(c) for c in room_model.theta_temp],
+                "neighbors": list(room_model.neighbors),
+                "residual_std_c": val_scores["room_temp_residual_std_c"].get(room_name),
+            }
+        result["rooms_using_self_learning_dispatch"] = list(dispatch_rooms.keys())
+        house_elec_blob = (
+            {
+                "feature_names": list(final_model.house_feature_names_),
+                "theta": [float(c) for c in final_model.theta_elec_],
+            }
+            if final_model.theta_elec_ is not None
+            else None
+        )
+        dispatch_blob = {
+            "rooms": dispatch_rooms,
+            "house_elec": house_elec_blob,
+            "fitted_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+            "dt_hours": dt_hours,
+            "room_temp_mae_c": val_scores["room_temp_mae_c"],
+        }
+        await save_json_blob(
+            emhass_conf,
+            "arx_model_room_dispatch_coefficients.json",
+            dispatch_blob,
+            logger,
+            keep_previous=True,
+        )
+
+        # Candidate-neighbor suggestions (informational only, never applied
+        # automatically): probe every OTHER configured room as a candidate
+        # neighbor - not just the ones already declared via
+        # heatpump_room_coupled_neighbors - so a real-looking but undeclared
+        # relationship can at least be surfaced for a human to consider.
+        candidate_couplings: list[dict] = []
+        if optim_conf.get("arx_model_coupling_enabled", True) and len(dfs_by_room) > 1:
+            declared_pairs = {
+                tuple(sorted((name, neighbor)))
+                for name, neighbors in neighbor_map.items()
+                for neighbor in neighbors
+            }
+            probe_neighbor_map = {
+                name: [other for other in dfs_by_room if other != name] for name in dfs_by_room
+            }
+            candidate_probe_model = ArxModel(
+                forgetting_factor=forgetting_factor, ridge=ridge, electric_only=electric_only
+            )
+            candidate_probe_model.fit(
+                df_raw,
+                dfs_by_room,
+                df_raw["electric_power"].to_numpy(),
+                None if electric_only else df_raw["gas_consumption"].to_numpy(),
+                probe_neighbor_map,
+            )
+            probe_coupling = candidate_probe_model.coupling_coefficients_kw_per_k(
+                room_thermal_mass_kj_per_k, dt_hours
+            )
+            for pair, g in probe_coupling.items():
+                if pair in declared_pairs or g <= _CANDIDATE_COUPLING_MIN_KW_PER_K:
+                    continue
+                candidate_couplings.append(
+                    {"room_a": pair[0], "room_b": pair[1], "suggested_conductance_kw_per_k": g}
+                )
+                logger.info(
+                    "arx-model-refit: possible undeclared coupling between "
+                    "%s and %s (~%.3f kW/K) - informational only, never applied "
+                    "automatically. Add both rooms to each other's "
+                    "heatpump_room_coupled_neighbors (with a manual "
+                    "heatpump_room_coupling_conductance placeholder) yourself if you "
+                    "want to test this pairing.",
+                    pair[0],
+                    pair[1],
+                    g,
+                )
+            if candidate_couplings:
+                await save_json_blob(
+                    emhass_conf,
+                    "arx_model_coupling_candidates.json",
+                    {
+                        "candidates": candidate_couplings,
+                        "fitted_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+                        "dt_hours": dt_hours,
+                    },
+                    logger,
+                )
+        result["candidate_couplings"] = candidate_couplings
+
+    logger.info(
+        "arx-model-refit: deployed=%s electric_only=%s electric_mae_w=%.2f "
+        "n_rooms=%d (n_rows=%d, window_days=%d)",
+        deployed,
+        electric_only,
+        val_scores["electric_mae_w"],
+        len(dfs_by_room),
+        n_rows,
+        window_days,
+    )
+    return result
+
+
+_ARX_MODEL_TUNE_FF_GRID = [0.95, 0.98, 0.99, 0.995, 0.999]
+_ARX_MODEL_TUNE_RIDGE_GRID = [1.0, 3.0, 10.0, 30.0, 100.0]
+
+
+async def tune_arx_model(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Grid-search forgetting_factor x ridge for the ARX model (25
+    candidates - 5x5 - each a cheap RLS fit+open-loop-score via the same
+    _fit_and_score scorer refit's own val-scoring probe uses) - picks
+    whichever combination minimizes mean per-room room_temp_mae_c on val
+    (room-temperature accuracy is what actually matters for dispatch;
+    electric/gas MAE are secondary and deliberately not part of the
+    objective). Deploys the winner fit on the full data (train+val+test),
+    overwriting arx_model.pkl.
+
+    Same optim_conf prerequisites as refit_arx_model (arx_model_refit_enabled,
+    use_influxdb, configured sensors) - tuning has identical prerequisites
+    to refitting, no separate enable flag.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :return: A summary dict for the web UI, or None when disabled/failed
+    :rtype: dict | None
+    """
+    emhass_conf = input_data_dict["emhass_conf"]
+
+    prep = await _prepare_arx_model_fit_data(input_data_dict, logger)
+    if prep is None:
+        return None
+    electric_only = prep["electric_only"]
+    df_raw = prep["df_raw"]
+    dfs_by_room = prep["dfs_by_room"]
+    neighbor_map = prep["neighbor_map"]
+    horizon_steps = prep["horizon_steps"]
+    split1 = prep["split1"]
+    split2 = prep["split2"]
+
+    from emhass.thermal.arx_model import ArxModel
+
+    rooms_train, rooms_val, _rooms_test = _split_rooms_by_time(dfs_by_room, split1, split2)
+    df_house_train = df_raw[df_raw.index < split1]
+    df_house_val = df_raw[(df_raw.index >= split1) & (df_raw.index < split2)]
+    fit_and_score = _make_arx_model_scorer(electric_only, neighbor_map, horizon_steps)
+
+    def _mean_room_temp_mae(ff: float, ridge: float) -> float:
+        candidate = ArxModel(forgetting_factor=ff, ridge=ridge, electric_only=electric_only)
+        scores = fit_and_score(candidate, df_house_train, rooms_train, df_house_val, rooms_val)
+        return float(np.mean(list(scores["room_temp_mae_c"].values())))
+
+    best: tuple[float, float, float] | None = None  # (mean_val_mae, forgetting_factor, ridge)
+    for ff in _ARX_MODEL_TUNE_FF_GRID:
+        for ridge in _ARX_MODEL_TUNE_RIDGE_GRID:
+            mean_mae = _mean_room_temp_mae(ff, ridge)
+            if best is None or mean_mae < best[0]:
+                best = (mean_mae, ff, ridge)
+
+    default_mae = _mean_room_temp_mae(0.995, 10.0)
+    best_mae, best_ff, best_ridge = best
+
+    final_model = ArxModel(
+        forgetting_factor=best_ff, ridge=best_ridge, electric_only=electric_only
+    )
+    final_model.fit(
+        df_raw,
+        dfs_by_room,
+        df_raw["electric_power"].to_numpy(),
+        None if electric_only else df_raw["gas_consumption"].to_numpy(),
+        neighbor_map,
+    )
+    deployed = await save_pickle_blob(emhass_conf, "arx_model.pkl", final_model, logger)
+
+    logger.info(
+        "arx-model-tune: best forgetting_factor=%.3f, ridge=%.1f "
+        "(val room_temp_mae_c=%.4f, vs. %.4f for the config default) over %d candidates.",
+        best_ff,
+        best_ridge,
+        best_mae,
+        default_mae,
+        len(_ARX_MODEL_TUNE_FF_GRID) * len(_ARX_MODEL_TUNE_RIDGE_GRID),
+    )
+
+    result = {
+        "deployed": deployed,
+        "best_forgetting_factor": best_ff,
+        "best_ridge": best_ridge,
+        "best_val_room_temp_mae_c": round(best_mae, 4),
+        "default_val_room_temp_mae_c": round(default_mae, 4),
+        "n_candidates_tried": len(_ARX_MODEL_TUNE_FF_GRID) * len(_ARX_MODEL_TUNE_RIDGE_GRID),
+        "room_temp_test_plot_df": {},
+        "electric_test_plot_df": {},
+        "gas_test_plot_df": {},
+    }
+
+    # Honest held-out test chart: refit on train+val (never on test itself)
+    # with the winning hyperparameters, score once on the test split -
+    # tuning always deploys its winner, so there's no deploy gate to
+    # compute here, just the chart.
+    df_house_test = prep["df_house_test"]
+    if len(df_house_test) >= 10:
+        _, _, rooms_test = _split_rooms_by_time(dfs_by_room, split1, split2)
+        df_house_trainval = df_raw[df_raw.index < split2]
+        rooms_trainval = {n: d[d.index < split2] for n, d in dfs_by_room.items()}
+        trainval_model = ArxModel(
+            forgetting_factor=best_ff, ridge=best_ridge, electric_only=electric_only
+        )
+        test_scores = fit_and_score(
+            trainval_model,
+            df_house_trainval,
+            rooms_trainval,
+            df_house_test,
+            rooms_test,
+            collect_series=True,
+        )
+        for room_name, pred_series in test_scores.get("room_temp_pred_series", {}).items():
+            actual_train = rooms_trainval[room_name]["room_temp"]
+            actual_test = test_scores["room_temp_actual_test_series"][room_name]
+            plot_index = actual_train.index.union(actual_test.index).union(pred_series.index)
+            df_plot = pd.DataFrame(index=plot_index, columns=["train", "test", "pred"], dtype=float)
+            df_plot.loc[actual_train.index, "train"] = actual_train.to_numpy()
+            df_plot.loc[actual_test.index, "test"] = actual_test.to_numpy()
+            df_plot.loc[pred_series.index, "pred"] = pred_series.to_numpy()
+            result["room_temp_test_plot_df"][room_name] = df_plot
+
+        def _build_test_plot_df(
+            actual_train: pd.Series, actual_test: pd.Series, pred_test: pd.Series
+        ) -> pd.DataFrame:
+            plot_index = actual_train.index.union(actual_test.index).union(pred_test.index)
+            df_plot_qty = pd.DataFrame(
+                index=plot_index, columns=["train", "test", "pred"], dtype=float
+            )
+            df_plot_qty.loc[actual_train.index, "train"] = actual_train.to_numpy()
+            df_plot_qty.loc[actual_test.index, "test"] = actual_test.to_numpy()
+            df_plot_qty.loc[pred_test.index, "pred"] = pred_test.to_numpy()
+            return df_plot_qty
+
+        result["electric_test_plot_df"]["house"] = _build_test_plot_df(
+            df_house_trainval["electric_power"],
+            test_scores["electric_actual_test_series"],
+            test_scores["electric_pred_series"],
+        )
+        if not electric_only:
+            result["gas_test_plot_df"]["house"] = _build_test_plot_df(
+                df_house_trainval["gas_consumption"],
+                test_scores["gas_actual_test_series"],
+                test_scores["gas_pred_series"],
+            )
+
+    return result
 
 
 async def dayahead_forecast_optim(
@@ -3390,6 +6238,7 @@ async def dayahead_forecast_optim(
 
     """
     _t0 = _time.monotonic()
+    await _apply_manual_load_runtime_overrides(input_data_dict, logger)
     soc_init = input_data_dict["params"]["passed_data"].get("soc_init")
     soc_final = input_data_dict["params"]["passed_data"].get("soc_final")
     # Honour the already-incurred billing-period peak under a capacity tariff,
@@ -3411,6 +6260,7 @@ async def dayahead_forecast_optim(
         )
     if isinstance(df_input_data_dayahead, bool) and not df_input_data_dayahead:
         return False
+    room_blind_positions = _build_room_blind_positions(input_data_dict, logger)
     with stage_timer(input_data_dict["stage_times"], "optim_solve", logger):
         opt = input_data_dict["opt"]
         lock = getattr(opt, "_solve_lock", None)
@@ -3427,6 +6277,7 @@ async def dayahead_forecast_optim(
                     stage_times=input_data_dict["stage_times"],
                     p_pv_plants=input_data_dict.get("p_pv_plants"),
                     pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
+                    room_blind_positions=room_blind_positions,
                 )
         else:
             opt_res_dayahead = opt.perform_dayahead_forecast_optim(
@@ -3439,6 +6290,7 @@ async def dayahead_forecast_optim(
                 stage_times=input_data_dict["stage_times"],
                 p_pv_plants=input_data_dict.get("p_pv_plants"),
                 pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
+                room_blind_positions=room_blind_positions,
             )
     # Save CSV file for publish_data
     if save_data_to_file:
@@ -3490,6 +6342,7 @@ async def naive_mpc_optim(
 
     """
     _t0 = _time.monotonic()
+    await _apply_manual_load_runtime_overrides(input_data_dict, logger)
     logger.info("Performing naive MPC optimization")
     # Prepare forecast data with costs, prices, outdoor temp, and GHI (with resolution warning)
     with stage_timer(input_data_dict["stage_times"], "price_prep", logger):
@@ -3540,6 +6393,7 @@ async def naive_mpc_optim(
     def_end_timestep = input_data_dict["params"]["optim_conf"].get(
         "end_timesteps_of_each_deferrable_load"
     )
+    room_blind_positions = _build_room_blind_positions(input_data_dict, logger)
     with stage_timer(input_data_dict["stage_times"], "optim_solve", logger):
         opt = input_data_dict["opt"]
         lock = getattr(opt, "_solve_lock", None)
@@ -3571,6 +6425,7 @@ async def naive_mpc_optim(
                     pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
                     battery_discharge_availability=battery_discharge_availability,
                     soc_floor=soc_floor,
+                    room_blind_positions=room_blind_positions,
                 )
         else:
             opt_res_naive_mpc = opt.perform_naive_mpc_optim(
@@ -3598,6 +6453,7 @@ async def naive_mpc_optim(
                 pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
                 battery_discharge_availability=battery_discharge_availability,
                 soc_floor=soc_floor,
+                room_blind_positions=room_blind_positions,
             )
     # Save CSV file for publish_data
     if save_data_to_file:
@@ -5076,6 +7932,335 @@ def _one_publish(logger: logging.Logger):
         yield publish
 
 
+def _has_contiguous_hold(series: pd.Series, target: float, hold_steps: int) -> bool:
+    """Return True if `series` contains a run of >= hold_steps consecutive
+    values that are all >= target. Mirrors the contiguous-window requirement
+    enforced by the legionella constraint in Optimization._add_thermal_battery_constraints.
+    """
+    if hold_steps <= 0 or series.empty:
+        return False
+    run = 0
+    for value in series.to_numpy():
+        if pd.notna(value) and value >= target:
+            run += 1
+            if run >= hold_steps:
+                return True
+        else:
+            run = 0
+    return False
+
+
+async def _maybe_record_legionella_completion(
+    ctx: PublishContext, opt_res_latest: pd.DataFrame
+) -> None:
+    """Mark a boiler's legionella cycle as completed (write-back last_run_iso)
+    when the just-solved plan actually achieves a contiguous hold at/above the
+    legionella target temperature. This is a "trust-the-plan" write-back: it
+    marks completion once the optimizer has committed to a compliant plan,
+    not once a real sensor confirms the tank reached temperature.
+    """
+    def_load_config = ctx.optim_conf.get("def_load_config", [])
+    if not isinstance(def_load_config, list):
+        return
+    time_step = ctx.input_data_dict["retrieve_hass_conf"]["optimization_time_step"]
+    time_step_hours = time_step.total_seconds() / 3600.0
+    if time_step_hours <= 0:
+        return
+
+    boiler_indices: list[int] = []
+    completions: list[str] = []
+    for k, load_cfg in enumerate(def_load_config):
+        hc = load_cfg.get("thermal_battery") if isinstance(load_cfg, dict) else None
+        if not hc or not bool(hc.get("legionella_due", False)):
+            continue
+        col_name = f"predicted_temp_heater{k}"
+        if col_name not in opt_res_latest.columns:
+            continue
+        legio_target = float(hc.get("legionella_target_temperature", 60.0))
+        hold_hours = float(hc.get("legionella_hold_hours", 0.0) or 0.0)
+        hold_steps = max(1, ceil(hold_hours / time_step_hours))
+        if _has_contiguous_hold(opt_res_latest[col_name], legio_target, hold_steps):
+            boiler_indices.append(k)
+            completions.append(pd.Timestamp.now(tz=UTC).isoformat())
+        else:
+            ctx.logger.debug(
+                "Legionella cycle for load %s planned but not yet confirmed "
+                "in the solved plan (no contiguous hold found).",
+                k,
+            )
+
+    if not boiler_indices:
+        return
+
+    # boiler index (0-based, among boilers only) is separate from the
+    # deferrable-load index k. Map back to boiler position using the append
+    # order recorded by _append_boiler_thermal_battery_loads (marked
+    # "_source": "boiler_auto"), not just "any thermal_battery entry" -
+    # a user-defined (non-boiler) thermal_battery load could sit at a lower
+    # index and would otherwise throw this mapping off.
+    boiler_last_run = list(ctx.optim_conf.get("boiler_legionella_last_run_iso", []))
+    def_load_boiler_indices = [
+        k
+        for k, load_cfg in enumerate(def_load_config)
+        if isinstance(load_cfg, dict)
+        and load_cfg.get("thermal_battery", {}).get("_source") == "boiler_auto"
+    ]
+    for k, iso_ts in zip(boiler_indices, completions, strict=False):
+        if k in def_load_boiler_indices:
+            boiler_pos = def_load_boiler_indices.index(k)
+            if boiler_pos < len(boiler_last_run):
+                boiler_last_run[boiler_pos] = iso_ts
+
+    await save_json_blob(
+        ctx.emhass_conf,
+        "boiler_runtime_state.json",
+        {"boiler_legionella_last_run_iso": boiler_last_run},
+        ctx.logger,
+    )
+    ctx.logger.info(
+        "Legionella cycle completion recorded for boiler load(s): %s", boiler_indices
+    )
+
+
+async def _maybe_record_manual_load_commitments(
+    ctx: PublishContext, opt_res_latest: pd.DataFrame
+) -> dict:
+    """Trust-the-plan write-back for manually-committed loads (see
+    manual_load_enabled): the first time a ready appliance has no persisted
+    commitment yet, read the just-solved plan's chosen start for that load
+    and persist it to data/manual_load_commitments.json. Once a commitment
+    exists it is never overwritten here - only
+    _apply_manual_load_runtime_overrides clears it (on confirmation or
+    deadline elapse), which is what keeps a shown-to-the-user plan from
+    moving on a later re-optimization.
+
+    Returns the (possibly updated) commitments dict so
+    _publish_manual_load_actions doesn't have to re-read the file.
+    """
+    manual_load_indices = ctx.params.get("passed_data", {}).get("manual_load_indices", {})
+    if not manual_load_indices:
+        return {}
+
+    commitments = await load_json_blob(
+        ctx.emhass_conf, "manual_load_commitments.json", ctx.logger, default={}
+    )
+    if not isinstance(commitments, dict):
+        commitments = {}
+    changed = False
+
+    for name, load_info in manual_load_indices.items():
+        if isinstance(commitments.get(name), dict) and commitments[name].get("committed_start_iso"):
+            continue  # already committed - the whole point is to never move it
+        k = load_info["k"]
+        col_name = f"P_deferrable{k}"
+        if col_name not in opt_res_latest.columns:
+            continue
+        nominal_power = float(load_info.get("nominal_power", 0.0) or 0.0)
+        active_threshold = max(0.1 * nominal_power, 20.0)
+        active = opt_res_latest[col_name][opt_res_latest[col_name] >= active_threshold]
+        if active.empty:
+            continue  # solver didn't schedule it this cycle (e.g. not ready yet)
+        start_time = active.index[0]
+        if not isinstance(start_time, pd.Timestamp):
+            continue
+        start_time = (
+            start_time.tz_localize(UTC) if start_time.tzinfo is None else start_time.tz_convert(UTC)
+        )
+        commitments[name] = {
+            "committed_start_iso": start_time.isoformat(),
+            "created_at_iso": pd.Timestamp.now(tz=UTC).isoformat(),
+        }
+        changed = True
+        ctx.logger.info(
+            "Manual load '%s' committed to start at %s", name, commitments[name]["committed_start_iso"]
+        )
+
+    if changed:
+        await save_json_blob(ctx.emhass_conf, "manual_load_commitments.json", commitments, ctx.logger)
+    return commitments
+
+
+def _format_manual_load_action(committed_start: pd.Timestamp | None, now: pd.Timestamp) -> str:
+    """Human-readable instruction for the manual-load action sensor - the
+    user asked to see how to set the appliance's physical delay-start timer,
+    not a raw timestamp.
+    """
+    if committed_start is None:
+        return "waiting"
+    remaining = committed_start - now
+    total_minutes = int(remaining.total_seconds() // 60)
+    if total_minutes <= 0:
+        return "Start now"
+    hours, minutes = divmod(total_minutes, 60)
+    if hours > 0:
+        return f"Set timer to {hours}h {minutes}m"
+    return f"Set timer to {minutes}m"
+
+
+async def _publish_manual_load_actions(ctx: PublishContext, commitments: dict) -> None:
+    """Publish each manual load's human-readable timer instruction
+    (sensor.manual_load_action_<name>): "waiting" with nothing committed yet,
+    "Set timer to Xh Ym" once a start has been committed, "Start now" once
+    that committed time has arrived. Derived state, not an opt_res column -
+    published as a side-effect, same as _publish_deferrable_states.
+    """
+    manual_load_indices = ctx.params.get("passed_data", {}).get("manual_load_indices", {})
+    if not manual_load_indices:
+        return
+    custom_action = ctx.params.get("passed_data", {}).get("custom_manual_load_action_id", [])
+    now = pd.Timestamp.now(tz=UTC)
+
+    for i, name in enumerate(manual_load_indices.keys()):
+        if i >= len(custom_action):
+            continue
+        commitment = commitments.get(name)
+        committed_start = None
+        if isinstance(commitment, dict) and commitment.get("committed_start_iso"):
+            try:
+                committed_start = pd.Timestamp(commitment["committed_start_iso"])
+                committed_start = (
+                    committed_start.tz_localize(UTC)
+                    if committed_start.tzinfo is None
+                    else committed_start.tz_convert(UTC)
+                )
+            except (ValueError, TypeError):
+                committed_start = None
+        state = _format_manual_load_action(committed_start, now)
+        entity_conf = custom_action[i]
+        await ctx.rh.post_data(
+            pd.Series([state], index=[now]),
+            0,
+            entity_conf["entity_id"],
+            entity_conf["device_class"],
+            entity_conf["unit_of_measurement"],
+            entity_conf["friendly_name"],
+            type_var="categorical",
+            **ctx.common_kwargs,
+        )
+
+
+def _translate_ev_power_to_mode(
+    power_w: float, min_1p: float, max_1p: float, min_3p: float, max_3p: float
+) -> tuple[str, str]:
+    """Heuristic translation from the optimizer's continuous EV charging
+    power to one of myenergi's 4 discrete charge modes + phase setting.
+
+    This is an explicit approximation: the myenergi Zappi (and similar
+    EVSEs) has no continuous-power service, only discrete
+    Stopped/Eco/Eco+/Fast modes plus a 1/3-phase select, so any mapping from
+    a continuous MILP power output onto those modes is inherently lossy.
+    """
+    if power_w < min_1p / 2:
+        return "stopped", "1_phase"
+    if power_w >= max_3p:
+        return "fast", "3_phase"
+    midpoint = (min_1p + max_1p) / 2
+    if power_w >= midpoint:
+        return "eco_plus", ("1_phase" if power_w <= max_1p else "3_phase")
+    return "eco", "1_phase"
+
+
+def _ev_conf_value(optim_conf: dict, key: str, i: int, default: float) -> float:
+    values = optim_conf.get(key, [])
+    try:
+        return float(values[i]) if i < len(values) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _ev_display_value(optim_conf: dict, key: str, i: int, default: str) -> str:
+    values = optim_conf.get(key, [])
+    if i < len(values) and values[i]:
+        return str(values[i])
+    return default
+
+
+async def _publish_ev_targets(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
+    """Publish each EV charger's target charge mode and phase, translated
+    from the optimizer's continuous power output via _translate_ev_power_to_mode.
+    EMHASS never calls the myenergi service directly; a companion HA
+    automation reads these sensors and calls select.select_option.
+    """
+    cols = []
+    ev_load_indices = ctx.params["passed_data"].get("ev_load_indices", {})
+    if not ev_load_indices:
+        return cols
+    custom_mode = ctx.params["passed_data"].get("custom_ev_charge_mode_target_id", [])
+    custom_phase = ctx.params["passed_data"].get("custom_ev_phase_target_id", [])
+    mode_default_labels = {"stopped": "Stopped", "fast": "Fast", "eco": "Eco", "eco_plus": "Eco+"}
+    mode_config_keys = {
+        "stopped": "ev_charge_mode_stopped_value",
+        "fast": "ev_charge_mode_fast_value",
+        "eco": "ev_charge_mode_eco_value",
+        "eco_plus": "ev_charge_mode_ecoplus_value",
+    }
+    phase_default_labels = {"1_phase": "1_phase", "3_phase": "3_phase"}
+    phase_config_keys = {
+        "1_phase": "ev_phase_select_value_1_phase",
+        "3_phase": "ev_phase_select_value_3_phase",
+    }
+
+    for i, (name, k) in enumerate(ev_load_indices.items()):
+        col_name = f"P_deferrable{k}"
+        if col_name not in opt_res_latest.columns:
+            continue
+        min_1p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_min_1_phase", i, 1380.0)
+        max_1p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_max_1_phase", i, 3680.0)
+        min_3p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_min_3_phase", i, 4140.0)
+        max_3p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_max_3_phase", i, 11000.0)
+
+        modes = []
+        phases = []
+        for power_w in opt_res_latest[col_name]:
+            mode, phase = _translate_ev_power_to_mode(
+                float(power_w), min_1p, max_1p, min_3p, max_3p
+            )
+            modes.append(
+                _ev_display_value(
+                    ctx.optim_conf, mode_config_keys[mode], i, mode_default_labels[mode]
+                )
+            )
+            phases.append(
+                _ev_display_value(
+                    ctx.optim_conf, phase_config_keys[phase], i, phase_default_labels[phase]
+                )
+            )
+        mode_series = pd.Series(modes, index=opt_res_latest.index)
+        phase_series = pd.Series(phases, index=opt_res_latest.index)
+        mode_col_name = f"ev_charge_mode_target_{name}"
+        phase_col_name = f"ev_phase_target_{name}"
+        opt_res_latest[mode_col_name] = mode_series
+        opt_res_latest[phase_col_name] = phase_series
+
+        if i < len(custom_mode):
+            entity_conf = custom_mode[i]
+            await ctx.rh.post_data(
+                mode_series,
+                ctx.idx,
+                entity_conf["entity_id"],
+                entity_conf["device_class"],
+                entity_conf["unit_of_measurement"],
+                entity_conf["friendly_name"],
+                type_var="categorical",
+                **ctx.common_kwargs,
+            )
+            cols.append(mode_col_name)
+        if i < len(custom_phase):
+            entity_conf = custom_phase[i]
+            await ctx.rh.post_data(
+                phase_series,
+                ctx.idx,
+                entity_conf["entity_id"],
+                entity_conf["device_class"],
+                entity_conf["unit_of_measurement"],
+                entity_conf["friendly_name"],
+                type_var="categorical",
+                **ctx.common_kwargs,
+            )
+            cols.append(phase_col_name)
+    return cols
+
+
 async def publish_data(
     input_data_dict: dict,
     logger: logging.Logger,
@@ -5185,12 +8370,23 @@ async def _publish_data(
     deferrable = await _publish_deferrable_loads(ctx, opt_res_latest)
     deferrable_states = await _publish_deferrable_states(ctx, opt_res_latest)
     thermal = await _publish_thermal_loads(ctx, opt_res_latest)
+    await _maybe_record_legionella_completion(ctx, opt_res_latest)
+    manual_load_commitments = await _maybe_record_manual_load_commitments(ctx, opt_res_latest)
+    await _publish_manual_load_actions(ctx, manual_load_commitments)
+    ev_targets = await _publish_ev_targets(ctx, opt_res_latest)
     status_and_costs = await _publish_status_and_costs(ctx, opt_res_latest)
     await _publish_power_posts(ctx, opt_res_latest, [p for p in power_posts if not p.setpoint])
     forecasts = [post.column for post in power_posts]
     # The summary's columns, in the order of the groups below
     cols_published = (
-        forecasts + deferrable + deferrable_states + thermal + battery + grid + status_and_costs
+        forecasts
+        + deferrable
+        + deferrable_states
+        + thermal
+        + ev_targets
+        + battery
+        + grid
+        + status_and_costs
     )
     # Return Summary DataFrame
     opt_res = opt_res_latest[cols_published].loc[[opt_res_latest.index[idx_closest]]]
@@ -5994,6 +9190,593 @@ async def main():
     ch.close()
     logger.removeHandler(ch)
     return action_result
+
+
+_PV_HORIZON_MIN_OBSERVATIONS = 40  # a small multiple of pv_shading_kalman's own per-anchor minimum
+
+
+async def refit_pv_horizon_model(input_data_dict: dict, logger: logging.Logger) -> dict | None:
+    """Learn a per-direction PV shading/horizon profile from historical
+    production, reusing the Kalman innovation-gate math already used for
+    sensorless window/door detection (see pv_shading_kalman.py's own
+    module docstring for why this is not a literal continuously-tracked
+    Kalman state).
+
+    Compares actual PV output (sensor_power_photovoltaics) against an
+    unobstructed clear-sky PVLib simulation
+    (Forecast._calculate_pvlib_power with apply_horizon_mask=False - it
+    must never mask against a profile it may itself be in the middle of
+    updating) driven by Open-Meteo historical weather
+    (Forecast.get_historical_weather_from_open_meteo, added earlier this
+    session), over a pv_horizon_refit_window_days window. The persisted
+    profile (pv_horizon_profile.json) is only ever read at forecast time
+    when pv_horizon_learning_enabled is true (see
+    Forecast._apply_pv_horizon_mask) - this action always runs when
+    invoked regardless of that flag, so a user can inspect a learned
+    profile before switching it on.
+
+    When sensor_power_photovoltaics_per_panel is configured (one entity_id
+    per physical panel, e.g. optimizers/microinverters), this also learns a
+    profile per panel - useful to localize a fixed, partial obstruction (a
+    chimney affecting only some panels) that a single combined production
+    sensor cannot distinguish from a full-width one. Diagnostics only (shown
+    in the pv-horizon-refit result, not applied to the forecast); currently
+    only supported with a single PV orientation group.
+
+    :param input_data_dict: A dictionnary with multiple data used by the action functions
+    :type input_data_dict: dict
+    :param logger: The passed logger object
+    :type logger: logging.Logger
+    :return: A summary dict for the web UI, or None when failed
+    :rtype: dict | None
+    """
+    from pvlib.irradiance import get_total_irradiance
+
+    from emhass.pv_shading_kalman import (
+        AZIMUTH_RENDER_SPACING_DEG,
+        aggregate_horizon_profile,
+        aggregate_partial_transmittance_surface,
+        classify_hard_object_instants,
+        classify_shaded_instants,
+        compute_geometrically_blind_azimuths,
+        compute_self_shading_curve,
+        compute_sun_path_envelope,
+        estimate_empirical_diffuse_transmission_factor,
+    )
+
+    optim_conf = input_data_dict["optim_conf"]
+    retrieve_hass_conf = input_data_dict["retrieve_hass_conf"]
+    emhass_conf = input_data_dict["emhass_conf"]
+    rh = input_data_dict["rh"]
+    fcst = input_data_dict["fcst"]
+
+    pv_sensor = retrieve_hass_conf.get("sensor_power_photovoltaics", "")
+    if not pv_sensor:
+        logger.error("pv-horizon-refit: sensor_power_photovoltaics is not configured")
+        return None
+    panel_sensors = [
+        s for s in retrieve_hass_conf.get("sensor_power_photovoltaics_per_panel", []) if s
+    ]
+
+    window_days = int(optim_conf.get("pv_horizon_refit_window_days", 60))
+    days_list = utils.get_days_list(window_days)
+    if not await rh.get_data(days_list, [pv_sensor, *panel_sensors]):
+        logger.error("pv-horizon-refit: failed to retrieve history from Home Assistant/InfluxDB")
+        return None
+    if pv_sensor not in rh.df_final.columns:
+        logger.error("pv-horizon-refit: no data retrieved for %s", pv_sensor)
+        return None
+    actual = rh.df_final[pv_sensor].dropna()
+    if actual.empty:
+        logger.error("pv-horizon-refit: no valid PV production data in the fetched window")
+        return None
+
+    try:
+        weather = await fcst.get_historical_weather_from_open_meteo(
+            days_list, ["ghi", "dni", "dhi", "outdoor_temp", "wind_speed"]
+        )
+    except Exception:
+        logger.error(
+            "pv-horizon-refit: failed to fetch historical weather from Open-Meteo", exc_info=True
+        )
+        return None
+    weather = weather.rename(columns={"outdoor_temp": "temp_air"})
+    # Open-Meteo's historical archive is hourly-only - a plain nearest-value
+    # reindex duplicates each hour's reading across every sub-hourly actual
+    # production timestamp, producing an artificial step in the "expected"
+    # clear-sky simulation exactly on the hour (real irradiance never jumps
+    # like that). Interpolating linearly in time between the two surrounding
+    # real hourly readings removes that step - it doesn't invent information
+    # about what truly happened between those two readings (a brief passing
+    # cloud can still be missed), but it stops a purely artificial
+    # discontinuity from masquerading as a shading-relevant signal.
+    combined_index = weather.index.union(actual.index)
+    weather = (
+        weather.reindex(combined_index).interpolate(method="time").reindex(actual.index).dropna()
+    )
+
+    common_index = actual.index.intersection(weather.index)
+    if len(common_index) < _PV_HORIZON_MIN_OBSERVATIONS:
+        logger.error(
+            "pv-horizon-refit: only %d aligned rows of actual production + weather over %d "
+            "days - too little to learn anything from.",
+            len(common_index),
+            window_days,
+        )
+        return None
+    actual = actual.loc[common_index]
+    weather = weather.loc[common_index]
+
+    expected = fcst._calculate_pvlib_power(weather, apply_horizon_mask=False).reindex(common_index)
+    # shaded (broad gate - any statistically significant deficit) feeds
+    # the new partial-transmittance surface below; hard_blocked (strict,
+    # >=95%-blocked gate) feeds aggregate_horizon_profile - the "solid
+    # obstruction" horizon proper. See classify_hard_object_instants's own
+    # docstring for why these are deliberately two different tests.
+    shaded = classify_shaded_instants(actual, expected)
+    hard_blocked = classify_hard_object_instants(actual, expected)
+    angles = Forecast.compute_solar_angles(
+        weather, retrieve_hass_conf["Latitude"], retrieve_hass_conf["Longitude"]
+    )
+
+    previous = await load_json_blob(emhass_conf, "pv_horizon_profile.json", logger, default=None)
+    previous_profile = (previous or {}).get("profile")
+    previous_partial_surface = (previous or {}).get("profile_partial_transmittance")
+    forgetting_factor = float(optim_conf.get("pv_horizon_refit_forgetting_factor", 0.7))
+    profile = aggregate_horizon_profile(
+        hard_blocked,
+        angles["solar_azimuth"],
+        angles["solar_elevation"],
+        actual,
+        expected,
+        previous_profile,
+        forgetting_factor,
+    )
+    # Genuinely partial attenuation (a tree canopy letting a varying
+    # fraction of light through depending on exactly where in its canopy
+    # the sun sits) - a separate, additional 2D (azimuth x elevation)
+    # layer applied on top of the hard-object horizon above, since a
+    # single scalar transmittance per azimuth can't represent it. Gated
+    # at apply-time against the sun's own real yearly elevation envelope
+    # (persisted below), computed once here rather than on every forecast
+    # call - it only depends on site latitude/longitude, not on anything
+    # that changes between refits.
+    partial_surface = aggregate_partial_transmittance_surface(
+        shaded,
+        hard_blocked,
+        angles["solar_azimuth"],
+        angles["solar_elevation"],
+        actual,
+        expected,
+        previous_partial_surface,
+        forgetting_factor,
+    )
+    sun_min_curve, sun_max_curve = compute_sun_path_envelope(
+        retrieve_hass_conf["Latitude"], retrieve_hass_conf["Longitude"]
+    )
+
+    plant_conf = input_data_dict["plant_conf"]  # also reused below (n_groups etc.)
+    self_shading_curve_combined = compute_self_shading_curve(
+        plant_conf["surface_tilt"][0], plant_conf["surface_azimuth"][0], AZIMUTH_RENDER_SPACING_DEG
+    )
+
+    # Empirical diffuse-light attenuation: a real-data alternative to
+    # compute_diffuse_transmission_factor's purely theoretical integral
+    # over the direct-beam horizon (which can't reflect an obstruction
+    # that affects the sky dome differently than the direct-beam model
+    # implies). Separates how much of the modeled DIRECT vs. DIFFUSE POA
+    # share is actually getting through via a plain regression over
+    # instants already confirmed clear of any known direct-beam shading -
+    # see estimate_empirical_diffuse_transmission_factor's own docstring.
+    poa = get_total_irradiance(
+        surface_tilt=plant_conf["surface_tilt"][0],
+        surface_azimuth=plant_conf["surface_azimuth"][0],
+        solar_zenith=90.0 - angles["solar_elevation"],
+        solar_azimuth=angles["solar_azimuth"],
+        dni=weather["dni"],
+        ghi=weather["ghi"],
+        dhi=weather["dhi"],
+    )
+    poa_global_safe = poa["poa_global"].replace(0.0, np.nan)
+    direct_share = (poa["poa_direct"] / poa_global_safe).fillna(0.0)
+    diffuse_share = ((poa["poa_sky_diffuse"] + poa["poa_ground_diffuse"]) / poa_global_safe).fillna(0.0)
+    confirmed_clear = ~shaded
+    previous_diffuse_factors = (previous or {}).get("diffuse_transmission_factor")
+    diffuse_transmission_factor = estimate_empirical_diffuse_transmission_factor(
+        actual,
+        expected,
+        direct_share,
+        diffuse_share,
+        confirmed_clear,
+        previous_diffuse_factors,
+        forgetting_factor,
+    )
+
+    # Per-panel diagnostics: localizes shading to specific panels (e.g. a
+    # chimney affecting only some of them) instead of only the combined
+    # system total. Two supported plant_conf shapes:
+    # - One orientation group: panels are physically identical, so the
+    #   system-wide unobstructed simulation already computed above
+    #   (expected) divided by the group's module count approximates each
+    #   panel's own unobstructed baseline - no separate PVLib run needed.
+    # - One orientation-group entry per panel, index-matched to
+    #   sensor_power_photovoltaics_per_panel (e.g. a plant configured as
+    #   N identical single-module/single-microinverter entries so the
+    #   combined forecast caps each panel at its own real inverter rating):
+    #   each panel's own exact PVLib simulation is used instead of the
+    #   divided approximation.
+    # A panel not currently configured/sensored keeps whatever was last
+    # persisted for it (same carry-forward philosophy as the season split
+    # in aggregate_horizon_profile), rather than being dropped from the file.
+    # Geometrically-blind azimuths: purely from tilt/azimuth/site
+    # location, no measurement needed - see compute_geometrically_blind_azimuths's
+    # own docstring for why this matters (an anchor that can never be
+    # tested stays at its cold-start default forever, indistinguishable
+    # from a confirmed-clear reading unless told apart ahead of time).
+    # Computed at AZIMUTH_RENDER_SPACING_DEG (not the coarser fitting
+    # spacing) since these sets are consumed only by render_horizon_polar_grid's
+    # fine-resolution chart, never by the live forecast mask. Only
+    # well-defined for the combined/aggregate chart when every panel
+    # shares one orientation - a multi-group plant has no single "blind
+    # for the system as a whole" set.
+    n_groups = len(plant_conf["surface_azimuth"])
+    blind_azimuths_combined = (
+        compute_geometrically_blind_azimuths(
+            plant_conf["surface_tilt"][0],
+            plant_conf["surface_azimuth"][0],
+            retrieve_hass_conf["Latitude"],
+            retrieve_hass_conf["Longitude"],
+            spacing_deg=AZIMUTH_RENDER_SPACING_DEG,
+        )
+        if n_groups == 1
+        else None
+    )
+
+    profile_per_panel = (previous or {}).get("profile_per_panel", {})
+    partial_surface_per_panel = (previous or {}).get("profile_partial_transmittance_per_panel", {})
+    blind_azimuths_per_panel: dict[str, set[int]] = {}
+    self_shading_curve_per_panel: dict[str, dict[float, float | None]] = {}
+    if panel_sensors:
+        panel_expected_map: dict[str, pd.Series] = {}
+        if n_groups == 1:
+            module_count = plant_conf["modules_per_string"][0] * plant_conf["strings_per_inverter"][0]
+            shared_expected = (expected / module_count).reindex(common_index)
+            panel_expected_map = dict.fromkeys(panel_sensors, shared_expected)
+            blind_azimuths_per_panel = dict.fromkeys(panel_sensors, blind_azimuths_combined)
+            self_shading_curve_per_panel = dict.fromkeys(panel_sensors, self_shading_curve_combined)
+        elif n_groups == len(panel_sensors):
+            cec_databases = fcst._load_cec_databases()
+            for i, sensor in enumerate(panel_sensors):
+                panel_expected_map[sensor] = fcst._calculate_pvlib_power_for_index(
+                    weather, i, apply_horizon_mask=False, cec_databases=cec_databases
+                ).reindex(common_index)
+                blind_azimuths_per_panel[sensor] = compute_geometrically_blind_azimuths(
+                    plant_conf["surface_tilt"][i],
+                    plant_conf["surface_azimuth"][i],
+                    retrieve_hass_conf["Latitude"],
+                    retrieve_hass_conf["Longitude"],
+                    spacing_deg=AZIMUTH_RENDER_SPACING_DEG,
+                )
+                self_shading_curve_per_panel[sensor] = compute_self_shading_curve(
+                    plant_conf["surface_tilt"][i],
+                    plant_conf["surface_azimuth"][i],
+                    AZIMUTH_RENDER_SPACING_DEG,
+                )
+        else:
+            logger.warning(
+                "pv-horizon-refit: sensor_power_photovoltaics_per_panel has %d sensor(s) "
+                "but the PV plant config has %d orientation group(s) - expected either "
+                "exactly 1 (divided across panels) or exactly %d (one config entry per "
+                "panel, index-matched) - skipping per-panel refit.",
+                len(panel_sensors),
+                n_groups,
+                len(panel_sensors),
+            )
+
+        # Peer reference for localizing which panel is responsible when
+        # something's off, independent of the weather-anchored expectation
+        # above (and its Open-Meteo hourly resolution ceiling): the best-
+        # performing panel right now is the best available proxy for what
+        # unobstructed output currently looks like. Needs at least 2
+        # present panels - with only 1, "max across panels" is just that
+        # panel itself (every peer-ratio trivially 1.0), which would
+        # silently disable per-panel shading detection entirely below.
+        present_panels = [s for s in panel_sensors if s in rh.df_final.columns]
+        peer_reference = (
+            rh.df_final[present_panels].max(axis=1) if len(present_panels) >= 2 else None
+        )
+
+        for sensor, panel_expected in panel_expected_map.items():
+            if sensor not in rh.df_final.columns:
+                continue
+            panel_actual = rh.df_final[sensor].dropna()
+            panel_common = panel_actual.index.intersection(panel_expected.index)
+            if len(panel_common) < _PV_HORIZON_MIN_OBSERVATIONS:
+                continue
+            # hard_blocked (not the broader classify_shaded_instants) to
+            # stay consistent with aggregate_horizon_profile's own
+            # "solid obstruction" semantics - same reasoning as the
+            # combined profile above. panel_shaded (the broader gate)
+            # feeds this panel's own partial-transmittance surface below,
+            # mirroring the combined shaded/hard_blocked split exactly.
+            panel_hard_blocked = classify_hard_object_instants(
+                panel_actual.loc[panel_common], panel_expected.loc[panel_common]
+            )
+            panel_shaded = classify_shaded_instants(
+                panel_actual.loc[panel_common], panel_expected.loc[panel_common]
+            )
+            if peer_reference is not None:
+                peer_common = panel_common.intersection(peer_reference.dropna().index)
+                if len(peer_common) >= _PV_HORIZON_MIN_OBSERVATIONS:
+                    # A moment where every panel dips together (weather, or
+                    # a slow-moving obstruction currently covering the
+                    # whole array) fails this peer test for all of them -
+                    # AND, not replace, so that case is correctly left to
+                    # the combined/system-wide profile above instead of
+                    # being misattributed to one specific panel. Applied to
+                    # both the hard-object and the broader shaded gate, so
+                    # panel_shaded & ~panel_hard_blocked (the partial-
+                    # transmittance surface's own input, same shape as the
+                    # combined case) isn't corrupted by a whole-array dip
+                    # that only the broader gate would otherwise still see.
+                    peer_hard_blocked = classify_hard_object_instants(
+                        panel_actual.loc[peer_common], peer_reference.loc[peer_common]
+                    )
+                    peer_shaded = classify_shaded_instants(
+                        panel_actual.loc[peer_common], peer_reference.loc[peer_common]
+                    )
+                    panel_hard_blocked = panel_hard_blocked & peer_hard_blocked.reindex(
+                        panel_common, fill_value=False
+                    )
+                    panel_shaded = panel_shaded & peer_shaded.reindex(
+                        panel_common, fill_value=False
+                    )
+            profile_per_panel[sensor] = aggregate_horizon_profile(
+                panel_hard_blocked,
+                angles["solar_azimuth"].loc[panel_common],
+                angles["solar_elevation"].loc[panel_common],
+                panel_actual.loc[panel_common],
+                panel_expected.loc[panel_common],
+                profile_per_panel.get(sensor),
+                forgetting_factor,
+            )
+            partial_surface_per_panel[sensor] = aggregate_partial_transmittance_surface(
+                panel_shaded,
+                panel_hard_blocked,
+                angles["solar_azimuth"].loc[panel_common],
+                angles["solar_elevation"].loc[panel_common],
+                panel_actual.loc[panel_common],
+                panel_expected.loc[panel_common],
+                partial_surface_per_panel.get(sensor),
+                forgetting_factor,
+            )
+
+    saved = await save_json_blob(
+        emhass_conf,
+        "pv_horizon_profile.json",
+        {
+            "profile": profile,
+            "profile_per_panel": profile_per_panel,
+            "profile_partial_transmittance": partial_surface,
+            "profile_partial_transmittance_per_panel": partial_surface_per_panel,
+            # String-keyed (JSON object keys must be strings) - converted
+            # back to numeric in Forecast._apply_pv_horizon_mask.
+            "sun_path_envelope": {
+                "min": {str(k): v for k, v in sun_min_curve.items()},
+                "max": {str(k): v for k, v in sun_max_curve.items()},
+            },
+            "diffuse_transmission_factor": diffuse_transmission_factor,
+            "last_refit_iso": pd.Timestamp.now(tz="UTC").isoformat(),
+        },
+        logger,
+    )
+    if not saved:
+        logger.error("pv-horizon-refit: failed to persist pv_horizon_profile.json")
+        return None
+
+    logger.info("pv-horizon-refit: updated horizon profile (%d anchors)", len(profile))
+    result = {
+        "pv_horizon_profile": profile,
+        "n_shaded_instants": int(shaded.sum()),
+        "n_observations": len(common_index),
+        "blind_azimuths_combined": blind_azimuths_combined,
+        "pv_horizon_partial_transmittance": partial_surface,
+        "self_shading_curve_combined": self_shading_curve_combined,
+        "sun_path_envelope": (sun_min_curve, sun_max_curve),
+        "diffuse_transmission_factor": diffuse_transmission_factor,
+    }
+    if profile_per_panel:
+        result["pv_horizon_profile_per_panel"] = profile_per_panel
+        result["blind_azimuths_per_panel"] = blind_azimuths_per_panel
+        result["self_shading_curve_per_panel"] = self_shading_curve_per_panel
+        result["pv_horizon_partial_transmittance_per_panel"] = partial_surface_per_panel
+    return result
+
+
+async def _resolve_load_profiles(
+    rh: RetrieveHass,
+    optim_conf: dict,
+    params_optim_conf: dict,
+    retrieve_hass_conf: dict,
+    params: dict,
+    logger: logging.Logger,
+) -> None:
+    """Per-cycle WashData program discovery, for any deferrable load with
+    load_washdata_enabled set AND a configured load_washdata_device -
+    independent of is_manual_load (see associations.csv: "being a washing
+    machine" and "being manually dispatched" are orthogonal). Runs inside
+    set_input_data_dict, before Forecast/OptimizationCache/Optimization are
+    built - unlike most other per-load fields, this is NOT frozen at
+    config-save time: it's read fresh on every action call so a profile that
+    WashData refines over more cycles is picked up automatically.
+
+    load_washdata_enabled is checked explicitly (not just a non-empty
+    device string) so that disabling the UI checkbox reliably turns this
+    off even if load_washdata_device[k] still holds a previously-picked
+    value underneath the now-hidden dropdown.
+
+    For each enabled load with a configured device slug (e.g. "wasmachine"), fetches
+    every entity via RetrieveHass.get_all_states() (a direct REST call,
+    deliberately bypassing InfluxDB - see _fetch_ha_entity_payload's
+    docstring) and discovers every learned program from the naming
+    convention WashData's ha_washdata integration uses:
+    sensor.<device>_profiel_<program>_aantal, whose attributes carry
+    power_profile/power_profile_interval_min and whose numeric state is a
+    run count. Ambiguity between multiple discovered programs is resolved
+    two ways:
+      - A manual load (is_manual_load[k]) with manual_load_program_select_sensor
+        configured: read that entity's current option (e.g. WashData's own
+        select.<device>_cyclusprogramma, which the human sets to the program
+        they're about to run) and match it to a discovered program by slug -
+        only a manual load can know this in advance, since a human is
+        physically choosing it.
+      - Otherwise (no select match, select unset/left on "auto_detect", or
+        the load isn't manual): fall back to the most-used discovered
+        program (highest run count), so an automatically-dispatched load can
+        still benefit from a real learned power shape instead of a
+        hand-typed load_programs guess.
+
+    Only on a fully valid resolution does this swap that load's flat
+    nominal_power_of_deferrable_loads[k] scalar for the resampled Watt
+    sequence, mirroring the pre-existing load_type == "program_based"
+    mechanism in _normalize_deferrable_load_categories.
+
+    Mutates BOTH optim_conf (the object about to be used to build/cache the
+    Optimization instance - see set_input_data_dict, where this and
+    params["optim_conf"] are distinct dict objects by this point) and
+    params_optim_conf (params["optim_conf"]) with the same values, so the
+    resolved sequence is visible both to the solver's cache key/constraints
+    and to _apply_manual_load_runtime_overrides / naive_mpc_optim /
+    dayahead_forecast_optim, which all read params["optim_conf"].
+
+    Any failure (HA unreachable, no learned program yet, missing/invalid
+    profile attributes) is caught and logged per-load; that load's existing
+    flat scalar values are left untouched, so it gracefully falls back to
+    the flat model.
+    """
+    devices = optim_conf.get("load_washdata_device", []) or []
+    enabled_flags = optim_conf.get("load_washdata_enabled", []) or []
+
+    def _is_enabled(idx: int) -> bool:
+        return bool(idx < len(enabled_flags) and enabled_flags[idx])
+
+    if not any(
+        _is_enabled(i) and str(device or "").strip()
+        for i, device in enumerate(devices)
+    ):
+        return
+
+    time_step = retrieve_hass_conf.get("optimization_time_step")
+    if isinstance(time_step, (int, float)):
+        time_step = pd.to_timedelta(time_step, "minutes")
+    if not isinstance(time_step, pd.Timedelta) or time_step <= pd.Timedelta(0):
+        return
+    target_step_min = time_step / pd.Timedelta(minutes=1)
+
+    is_manual_load = optim_conf.get("is_manual_load", []) or []
+    program_select_sensors = retrieve_hass_conf.get("manual_load_program_select_sensor", []) or []
+
+    all_states = None  # fetched lazily, once, only if a device is actually configured
+    for k, device in enumerate(devices):
+        device = str(device or "").strip()
+        if not device or not _is_enabled(k):
+            continue
+        try:
+            if all_states is None:
+                all_states = await rh.get_all_states()
+            prefix = f"sensor.{device}_profiel_"
+            suffix = "_aantal"
+            programs = []
+            for state_obj in all_states:
+                entity_id = str(state_obj.get("entity_id", ""))
+                if not entity_id.startswith(prefix) or not entity_id.endswith(suffix):
+                    continue
+                attributes = state_obj.get("attributes") or {}
+                sequence = utils._parse_profile_to_float_list(attributes.get("power_profile"))
+                if not sequence:
+                    continue
+                try:
+                    source_interval = float(attributes.get("power_profile_interval_min"))
+                except (TypeError, ValueError):
+                    source_interval = None
+                if not source_interval or source_interval <= 0:
+                    continue
+                resampled = utils._resample_power_profile(sequence, source_interval, target_step_min)
+                if not resampled:
+                    continue
+                try:
+                    count = float(state_obj.get("state"))
+                except (TypeError, ValueError):
+                    count = 0.0
+                slug = entity_id[len(prefix) : -len(suffix)]
+                programs.append({"slug": slug, "power_pattern": resampled, "count": count})
+
+            if not programs:
+                logger.debug(
+                    "Load %d: no learned WashData programs found yet for device '%s', "
+                    "falling back to configured flat power/duration",
+                    k,
+                    device,
+                )
+                continue
+
+            chosen = None
+            if k < len(is_manual_load) and is_manual_load[k]:
+                select_sensor = (
+                    str(program_select_sensors[k]).strip()
+                    if k < len(program_select_sensors)
+                    else ""
+                )
+                if select_sensor:
+                    payload = await rh.get_entity_state_and_attributes(select_sensor)
+                    selected = str((payload or {}).get("state") or "").strip()
+                    if selected and selected.lower() != "auto_detect":
+                        selected_slug = re.sub(r"[^a-z0-9_]+", "_", selected.lower()).strip("_")
+                        chosen = next((p for p in programs if p["slug"] == selected_slug), None)
+                        if chosen is None:
+                            logger.warning(
+                                "Load %d: %s = '%s' doesn't match any discovered WashData "
+                                "program for device '%s' (have: %s), falling back to most-used",
+                                k,
+                                select_sensor,
+                                selected,
+                                device,
+                                ", ".join(p["slug"] for p in programs),
+                            )
+
+            if chosen is None:
+                chosen = max(programs, key=lambda p: p["count"])
+
+            resampled = chosen["power_pattern"]
+            for oc in (optim_conf, params_optim_conf):
+                nom = oc.get("nominal_power_of_deferrable_loads")
+                if isinstance(nom, list) and k < len(nom):
+                    nom[k] = list(resampled)
+                op_hours = oc.get("operating_hours_of_each_deferrable_load")
+                if isinstance(op_hours, list) and k < len(op_hours):
+                    op_hours[k] = len(resampled)
+                dispatch = oc.get("load_dispatch_mode")
+                if isinstance(dispatch, list) and k < len(dispatch):
+                    dispatch[k] = "program"
+
+            logger.info(
+                "Load %d ('%s'): resolved WashData program '%s' (%d steps at %.1f min, "
+                "%d program(s) discovered)",
+                k,
+                device,
+                chosen["slug"],
+                len(resampled),
+                target_step_min,
+                len(programs),
+            )
+        except Exception as e:  # a WashData/HA hiccup must never break optimization
+            logger.warning(
+                "Load %d: error resolving WashData device '%s' (%s), falling back",
+                k,
+                device,
+                e,
+            )
+            continue
 
 
 def main_sync():

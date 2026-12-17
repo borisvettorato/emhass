@@ -1354,6 +1354,134 @@ class RetrieveHass:
         self.ha_config = config
         return self.ha_config
 
+    async def _fetch_ha_entity_payload(self, entity_id: str) -> dict[str, Any] | None:
+        """
+        Shared direct-REST fetch of an entity's raw state payload
+        (``{"state": ..., "attributes": {...}, ...}``), always bypassing
+        InfluxDB (and websocket statistics) entirely.
+
+        get_data() answers "what did this look like over the last N days" -
+        the right tool for forecasting/training. This answers "what is this
+        entity's value right now", a different need (e.g. the Thermal
+        Comfort page's live room-temperature forecast, read from
+        sensor.temp_predicted{k}'s attributes). Backs
+        get_entity_state_and_attributes().
+
+        :param entity_id: The entity to read.
+        :type entity_id: str
+        :return: The raw HA payload dict, or None if the entity id is empty,
+            no token is available, or the request fails for any reason.
+        :rtype: dict | None
+        """
+        if not entity_id:
+            return None
+        token = self.long_lived_token
+        if not token or token == "empty":
+            token = os.getenv("SUPERVISOR_TOKEN", "")
+        if not token:
+            return None
+        if self.hass_url == hass_url:
+            url = self.hass_url + "/states/" + entity_id
+        else:
+            url = self.hass_url + "api/states/" + entity_id
+        headers = {
+            "Authorization": header_auth + " " + token,
+            "content-type": header_accept,
+        }
+        try:
+            session = await self._get_session()
+            async with session.get(url, headers=headers, ssl=self.ssl_verify) as response:
+                response.raise_for_status()
+                data = await response.read()
+                payload = orjson.loads(data)
+        except Exception as e:
+            self.logger.debug(f"Unable to fetch state payload for {entity_id}: {e}")
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    async def get_current_state(self, entity_id: str) -> float | None:
+        """
+        Fetch a single entity's *current* state directly via the HA REST
+        API, always bypassing InfluxDB (and websocket statistics) entirely -
+        see _fetch_ha_entity_payload for the rationale.
+
+        :param entity_id: The entity to read.
+        :type entity_id: str
+        :return: The parsed numeric state ("on"/"off" map to 1.0/0.0), or
+            None if the entity is missing/unknown/unavailable or the
+            request fails for any reason.
+        :rtype: float | None
+        """
+        payload = await self._fetch_ha_entity_payload(entity_id)
+        if payload is None:
+            return None
+        state = payload.get("state")
+        if state in (None, "unknown", "unavailable", ""):
+            return None
+        if state == "on":
+            return 1.0
+        if state == "off":
+            return 0.0
+        try:
+            return float(state)
+        except (TypeError, ValueError):
+            return None
+
+    async def get_entity_state_and_attributes(self, entity_id: str) -> dict[str, Any] | None:
+        """
+        Fetch an entity's state *and* attributes directly via REST (always
+        bypassing InfluxDB - see _fetch_ha_entity_payload). Used by the
+        Thermal Comfort page's room-temperature forecast, read from
+        sensor.temp_predicted{k}'s predicted_temperatures attribute.
+
+        :param entity_id: The entity to read.
+        :type entity_id: str
+        :return: The raw HA payload dict (``{"state": ..., "attributes":
+            {...}, ...}``), or None if missing/unavailable/the request fails.
+        :rtype: dict | None
+        """
+        return await self._fetch_ha_entity_payload(entity_id)
+
+    async def get_all_states(self) -> list[dict[str, Any]]:
+        """
+        Fetch every entity's current state/attributes in one REST call
+        (``GET /api/states``), always bypassing InfluxDB - see
+        _fetch_ha_entity_payload for the rationale. The HA REST API has no
+        server-side entity_id-prefix filter, so this is the building block
+        for discovering a *family* of related entities by naming
+        convention (e.g. every ``sensor.<device>_profiel_<program>_aantal``
+        a WashData device has learned) - callers filter the returned list
+        client-side.
+
+        :return: A list of raw HA payload dicts (``{"entity_id": ...,
+            "state": ..., "attributes": {...}}``), or an empty list if no
+            token is available or the request fails for any reason.
+        :rtype: list[dict]
+        """
+        token = self.long_lived_token
+        if not token or token == "empty":
+            token = os.getenv("SUPERVISOR_TOKEN", "")
+        if not token:
+            return []
+        if self.hass_url == hass_url:
+            url = self.hass_url + "/states"
+        else:
+            url = self.hass_url + "api/states"
+        headers = {
+            "Authorization": header_auth + " " + token,
+            "content-type": header_accept,
+        }
+        try:
+            session = await self._get_session()
+            async with session.get(url, headers=headers, ssl=self.ssl_verify) as response:
+                response.raise_for_status()
+                data = await response.read()
+                payload = orjson.loads(data)
+        except Exception as e:
+            self.logger.debug(f"Unable to fetch all states: {e}")
+            return []
+        return payload if isinstance(payload, list) else []
+
     async def get_data(
         self,
         days_list: pd.date_range,

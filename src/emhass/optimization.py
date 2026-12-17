@@ -182,6 +182,28 @@ SHARED_TANK_START_RECOVERY_PENALTY = 1000.0
 # never to bind.
 THERMAL_FREE_GAIN_RELIEF = 100.0
 
+# Per-degree-per-timestep price of an UNAVOIDABLE comfort-bound violation
+# during the self-learning/RC-physics dispatch soft-comfort-bounds retry
+# pass (self._soft_comfort_bounds_pass) - see
+# _add_thermal_battery_bounds_and_penalty's own comment. Large enough to
+# dominate any real cost/comfort trade-off in the objective (so a genuinely
+# avoidable violation is never "cheaper" than the real fix), but a finite
+# value rather than a big-M placeholder, since it directly scales the
+# objective and must stay solver-well-conditioned.
+_COMFORT_VIOLATION_PENALTY_PER_DEGREE = 1000.0
+
+# Extra air-changes-per-hour applied at the near-term step only, while a
+# room's window/door is reported open right now (see
+# command_line.py::_build_room_opening_open - not yet wired to a live
+# sensor in this round, so these three constants are currently dead code,
+# kept only so _relax_opening_temp_bounds's callers don't need a separate
+# code path once that wiring is added).
+OPENING_EXTRA_ACH = 8.0
+# Effectively "anything goes": the comfort bound a room's own window/door
+# being open right now is relaxed to, at the one timestep it's open.
+OPENING_RELAX_MIN_TEMP = -100.0
+OPENING_RELAX_MAX_TEMP = 1000.0
+
 # Highest COP a heat pump is given: utils.calculate_cop_heatpump and
 # utils.cop_from_tank_temperature both clip to it. Bounds a DP-refinable COP,
 # whose value is only known after the refinement.
@@ -449,6 +471,128 @@ def _coordinated_config_problem(optim_conf: dict) -> str | None:
     return None
 
 
+def _resolve_phase_tag(tag: str, phase_labels: list[str]) -> list[str] | None:
+    """Parse a load_phase/battery_phase tag (see _add_phase_balance_constraints)
+    into the list of phase labels it refers to.
+
+    A tag is either empty ("", unassigned - excluded from every phase's
+    sum), a single label ("L1"), or any "+"-joined combination of 2 or
+    more labels ("L1+L2", "L1+L2+L3", any order) for a device that is
+    itself wired across more than one phase - a genuinely multi-phase
+    heat pump compressor, boiler element, battery inverter, or a fixed
+    multi-phase-only EV charger with no single-phase fallback. Power is
+    assumed evenly split across whichever phases are named (the standard
+    assumption for a symmetric multi-phase load, the same reasoning
+    already used for PV's even-split fallback).
+
+    Returns None for "" (unassigned) or when the tag is malformed or
+    names any phase that isn't currently active (see phase_labels) - the
+    caller should treat None as "exclude entirely" and log once for the
+    latter case: a stale/typo'd tag should degrade coverage visibly,
+    never silently misattribute power to the wrong phase count.
+    """
+    tag = tag.strip()
+    if not tag:
+        return None
+    labels = [p.strip() for p in tag.split("+") if p.strip()]
+    if not labels or any(p not in phase_labels for p in labels):
+        return None
+    return labels
+
+
+def _linearize_relu(
+    constraints: list, expr, lower_bound: float, upper_bound: float, name: str
+) -> tuple[cp.Variable, cp.Variable]:
+    """Exact MILP linearization of ``z = max(expr, 0)``, for an affine CVXPY
+    expression ``expr`` with known constant bounds ``[lower_bound,
+    upper_bound]`` (``lower_bound`` may be negative or positive; the
+    formulation is exact either way, including when the bound doesn't
+    actually contain 0).
+
+    Introduces one new boolean indicator ``b`` (``b == 1`` <=> ``expr >=
+    0`` at any feasible, non-dominated solution) and one new nonneg
+    variable ``z``, with exactly 3 linking inequalities:
+
+        z >= expr
+        z <= upper_bound * b
+        z <= expr - lower_bound * (1 - b)
+
+    No separate constraint is needed to force ``b`` to actually track
+    ``expr``'s sign - it falls out for free: if ``expr > 0`` and ``b`` were
+    0, the first and second constraints would require ``z >= expr > 0``
+    and ``z <= 0`` simultaneously (infeasible), and symmetrically if
+    ``expr < 0`` and ``b`` were 1, ``z <= expr - lower_bound*0 = expr < 0``
+    would contradict ``z``'s own non-negativity - so any feasible ``b`` is
+    already the correct one.
+
+    Used for ``delta_supply = max(supply_temp - room_last, 0)`` and
+    ``delta_env = max(room_last - outdoor_temp, 0)`` in
+    ``_add_self_learning_dispatch_milp_constraints`` - unlike the
+    reference-trajectory-linearized version these replace, both operands
+    here are live CVXPY expressions (``supply_temp`` is now a decision
+    variable, ``room_last`` a recurrence variable), so this can no longer
+    be computed as a plain numpy ``np.clip``.
+
+    :param constraints: Constraint list to append the 3 new inequalities to.
+    :param expr: The affine CVXPY expression to take ``max(expr, 0)`` of.
+    :param lower_bound: A valid constant lower bound on every element of `expr`.
+    :param upper_bound: A valid constant upper bound on every element of `expr`.
+    :param name: Unique name prefix for the new `b`/`z` CVXPY variables.
+    :return: ``(z, b)`` - the ReLU output and its sign indicator.
+    :rtype: tuple[cp.Variable, cp.Variable]
+    """
+    n = expr.shape[0] if getattr(expr, "shape", None) else 1
+    b = cp.Variable(n, boolean=True, name=f"{name}_ind")
+    z = cp.Variable(n, nonneg=True, name=f"{name}_relu")
+    constraints.append(z >= expr)
+    constraints.append(z <= upper_bound * b)
+    constraints.append(z <= expr - lower_bound * (1 - b))
+    return z, b
+
+
+def _linearize_binary_times_continuous(
+    constraints: list,
+    binary_var,
+    continuous_expr,
+    continuous_lower_bound: float,
+    continuous_upper_bound: float,
+    name: str,
+) -> cp.Variable:
+    """Exact MILP linearization of ``z = binary_var * continuous_expr`` -
+    the standard McCormick reformulation for a product where one factor is
+    genuinely boolean, which (unlike the general continuous x continuous
+    case) is exact, not a relaxation:
+
+        z <= continuous_upper_bound * binary_var
+        z >= continuous_lower_bound * binary_var
+        z <= continuous_expr - continuous_lower_bound * (1 - binary_var)
+        z >= continuous_expr - continuous_upper_bound * (1 - binary_var)
+
+    Used for ``duty_x_delta_supply``/``duty_x_delta_env`` in
+    ``_add_self_learning_dispatch_milp_constraints``, where `binary_var` is
+    the shared heat-source on/off variable and `continuous_expr` is the
+    (already-linearized-via-`_linearize_relu`) `delta_supply`/`delta_env`
+    output - both always >= 0 in practice, so `continuous_lower_bound` is
+    normally 0, but the formulation is exact for any valid bound pair.
+
+    :param constraints: Constraint list to append the 4 new inequalities to.
+    :param binary_var: A boolean CVXPY variable.
+    :param continuous_expr: An affine CVXPY expression, the other factor.
+    :param continuous_lower_bound: A valid constant lower bound on `continuous_expr`.
+    :param continuous_upper_bound: A valid constant upper bound on `continuous_expr`.
+    :param name: Unique name prefix for the new `z` CVXPY variable.
+    :return: `z`, equal to `binary_var * continuous_expr` at every feasible point.
+    :rtype: cp.Variable
+    """
+    n = continuous_expr.shape[0] if getattr(continuous_expr, "shape", None) else 1
+    z = cp.Variable(n, name=f"{name}_bxc")
+    constraints.append(z <= continuous_upper_bound * binary_var)
+    constraints.append(z >= continuous_lower_bound * binary_var)
+    constraints.append(z <= continuous_expr - continuous_lower_bound * (1 - binary_var))
+    constraints.append(z >= continuous_expr - continuous_upper_bound * (1 - binary_var))
+    return z
+
+
 class Optimization:
     r"""
     Optimize the deferrable load and battery energy dispatch problem using \
@@ -534,6 +678,14 @@ class Optimization:
         self.n_inv = utils.validate_num_inverters(self.plant_conf)
         self.pv_inverters: list[int] = []
         self.inverter_specs: list[dict] = []
+        # Number of electrical phases (1/2/3) for the additive per-phase
+        # power-balance safety constraint (see _add_phase_balance_constraints).
+        # <= 1 leaves the whole feature inert - phase_labels stays empty, and
+        # every downstream check keys off that emptiness rather than n_phases
+        # directly, so a stray >1 value with no labels built yet can never
+        # half-activate the feature.
+        self.n_phases = int(self.plant_conf.get("number_of_phases", 1) or 1)
+        self.phase_labels = [f"L{i + 1}" for i in range(self.n_phases)] if self.n_phases > 1 else []
         self.freq = self.retrieve_hass_conf["optimization_time_step"]
         self.time_zone = self.retrieve_hass_conf["time_zone"]
         # total_seconds: .seconds is 0 for a step of a whole day (1440 minutes)
@@ -609,6 +761,18 @@ class Optimization:
         # These will be updated in perform_optimization without rebuilding the problem
         self.param_pv_forecast = cp.Parameter(self.num_timesteps, name="pv_forecast")
         self.param_load_forecast = cp.Parameter(self.num_timesteps, name="load_forecast")
+        # Per-phase load/PV parameters (only when number_of_phases > 1) - see
+        # _add_phase_balance_constraints. Populated from the p_load_phase_{lbl}/
+        # p_pv_phase_{lbl} columns command_line.py writes onto data_opt, the same
+        # optional-column side-channel already used for ghi/wind_speed/dni/dhi.
+        self.param_load_forecast_phase = {
+            lbl: cp.Parameter(self.num_timesteps, name=f"load_forecast_{lbl}")
+            for lbl in self.phase_labels
+        }
+        self.param_pv_forecast_phase = {
+            lbl: cp.Parameter(self.num_timesteps, nonneg=True, name=f"pv_forecast_{lbl}")
+            for lbl in self.phase_labels
+        }
         self.param_load_cost = cp.Parameter(self.num_timesteps, name="load_cost")
         # Non-negative clip of the import tariff, used only by the battery-first
         # priority penalty (issue #1002). Pricing that penalty off the raw signed
@@ -2128,13 +2292,46 @@ class Optimization:
         }
 
     def _pad_temp_array(self, temp_list: list, n: int, default: float) -> np.ndarray:
-        """Pad/truncate temperature list to length n, replacing None with default."""
+        """Pad/truncate temperature list to length n, replacing None with default.
+
+        A non-empty list shorter than n is extended by repeating its OWN
+        last entry - the user's real configured bound - not the generic
+        `default`. `default` only stands in for a None found inside the
+        list, or for the whole array when temp_list is empty/unconfigured.
+        Extending a real-but-short list with `default` instead would
+        silently widen that bound (e.g. to 26.0/18.0C) for every step past
+        the horizon the list was originally sized for - exactly the steps
+        a longer-than-expected solve (a longer MPC horizon, or a backtest
+        window) adds.
+        """
         if not temp_list:
             return np.full(n, default)
         arr = np.array([default if v is None else float(v) for v in temp_list[:n]])
         if len(arr) < n:
-            arr = np.concatenate([arr, np.full(n - len(arr), default)])
+            arr = np.concatenate([arr, np.full(n - len(arr), arr[-1])])
         return arr
+
+    def _relax_opening_temp_bounds(
+        self, min_arr: np.ndarray, max_arr: np.ndarray, is_open: bool
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Relax a room's min/max comfort-temperature bound at the near-term
+        timestep (index 1 - min_temps_param[1:]/max_temps_param[1:] is what
+        is actually constrained, index 0 being the separately-pinned
+        start_temperature) while its window/door is reported open right now,
+        so pausing heat input there can never make that one solve
+        infeasible against a comfort bound it currently has no way to meet.
+
+        Currently always a no-op (is_open is always False - see
+        OPENING_EXTRA_ACH's own comment): ported as a shared tail-end step
+        for the self-learning/RC-physics dispatch methods, which already
+        call it, rather than having them special-case its absence.
+        """
+        if is_open and len(min_arr) > 1 and len(max_arr) > 1:
+            min_arr = min_arr.copy()
+            max_arr = max_arr.copy()
+            min_arr[1] = OPENING_RELAX_MIN_TEMP
+            max_arr[1] = OPENING_RELAX_MAX_TEMP
+        return min_arr, max_arr
 
     def _persist_q_input(self, k: int, params: dict, hc: dict) -> None:
         """Auto-persist Q_input from previous solve and apply manual override.
@@ -5777,6 +5974,171 @@ class Optimization:
         # -p_grid_neg <= max_to_grid[t] * (1 - D[t])
         constraints.append(-p_grid_neg <= cp.multiply(max_power_to_grid_arr, (1 - D)))
 
+    def _add_phase_balance_constraints(self, constraints: list) -> None:
+        """Cap the combined power any single electrical phase (L1/L2/L3)
+        draws from - or injects into - the grid, when number_of_phases
+        (System) is 2 or 3 (self.phase_labels is only ever non-empty in
+        that case - see __init__). Early-returns (zero constraints
+        appended) otherwise, leaving every single-phase deployment
+        byte-identical.
+
+        A pure additive safety layer: the aggregate power balance and
+        objective function (_add_main_power_balance_constraints) are
+        completely unchanged - tariffs bill on total energy, not per
+        phase, so touching the cost side here would be wrong. Instead
+        this reconstructs each phase's own net grid draw from whichever
+        deferrable loads/batteries/uncontrolled load/PV are actually
+        tagged to that phase (load_phase/battery_phase/
+        sensor_power_load_phase/sensor_power_photovoltaics_phase) and
+        caps it against maximum_power_from_grid_per_phase/
+        maximum_power_to_grid_per_phase - additional to, not instead of,
+        the existing whole-house maximum_power_from_grid/
+        maximum_power_to_grid limit.
+
+        Sign convention matches _add_main_power_balance_constraints
+        exactly: rearranging that constraint into "net grid import" form
+        gives G = p_load + p_def_sum - p_pv + p_pv_curtailment -
+        p_sto_pos_total - p_sto_neg_total (p_sto_pos = discharge, a
+        source; p_sto_neg = charge, a sink, already <= 0 - so
+        "- p_sto_pos - p_sto_neg" correctly adds charging draw and
+        subtracts discharging supply). This method computes the same
+        expression restricted to whatever is tagged to each phase - a
+        load/battery left unassigned (phase "") simply never appears in
+        any phase's sum, the safe direction of incompleteness.
+
+        A load/battery phase tag is parsed by _resolve_phase_tag - a
+        single phase ("L1"), any "+"-joined combination ("L1+L2",
+        "L1+L2+L3") for a device wired across more than one phase (power
+        assumed evenly split across the named phases), or "" (excluded
+        entirely). A tag naming a phase that isn't active (e.g. "L3" while
+        number_of_phases=2, or "L1+L3" with the same) is excluded from
+        every phase's sum and logged once as a warning, not raised - a
+        stale/typo'd tag should degrade coverage visibly, never crash the
+        whole optimization run.
+        """
+        if not self.phase_labels:
+            return
+
+        n = self.num_timesteps
+        num_def_loads = int(self.optim_conf.get("number_of_deferrable_loads", 0) or 0)
+        load_phase = self.optim_conf.get("load_phase", []) or []
+        is_electric = self.optim_conf.get("is_electric_load", [True] * num_def_loads)
+        p_deferrable = self.vars.get("p_deferrable", [])
+
+        battery_phase_raw = self.plant_conf.get("battery_phase", "")
+        battery_phase = (
+            battery_phase_raw if isinstance(battery_phase_raw, list)
+            else [battery_phase_raw] * self.n_batt
+        )
+        p_sto_pos_list = self.vars.get("p_sto_pos", [])
+        p_sto_neg_list = self.vars.get("p_sto_neg", [])
+
+        compute_curtailment = bool(self.plant_conf.get("compute_curtailment", False))
+        p_pv_curtailment = self.vars.get("p_pv_curtailment") if compute_curtailment else None
+        pv_forecast_total = self.param_pv_forecast.value
+        if pv_forecast_total is None:
+            pv_forecast_total = np.zeros(n)
+
+        def _phase_limit_scalar(raw, i):
+            if isinstance(raw, list):
+                if len(raw) == self.n_phases:
+                    return raw[i]
+                return raw[0] if raw else 4000.0
+            return raw if raw is not None else 4000.0
+
+        unknown_load_labels: set[str] = set()
+        unknown_batt_labels: set[str] = set()
+
+        # Pre-classify every load/battery once (not per phase-loop
+        # iteration): each entry is (weight, index) - weight=1.0 for a
+        # device pinned to exactly one phase, weight=1/len(labels) for a
+        # "+"-combination device that contributes to each named phase's
+        # sum (see _resolve_phase_tag).
+        load_terms_by_phase: dict[str, list[tuple[float, int]]] = {lbl: [] for lbl in self.phase_labels}
+        for k in range(min(num_def_loads, len(p_deferrable))):
+            if k < len(is_electric) and not bool(is_electric[k]):
+                continue
+            raw_tag = str(load_phase[k]).strip() if k < len(load_phase) else ""
+            if not raw_tag:
+                continue
+            resolved = _resolve_phase_tag(raw_tag, self.phase_labels)
+            if resolved is None:
+                unknown_load_labels.add(raw_tag)
+                continue
+            weight = 1.0 / len(resolved)
+            for lbl in resolved:
+                load_terms_by_phase[lbl].append((weight, k))
+
+        batt_terms_by_phase: dict[str, list[tuple[float, int]]] = {lbl: [] for lbl in self.phase_labels}
+        for b in range(len(p_sto_pos_list)):
+            raw_tag = str(battery_phase[b]).strip() if b < len(battery_phase) else ""
+            if not raw_tag:
+                continue
+            resolved = _resolve_phase_tag(raw_tag, self.phase_labels)
+            if resolved is None:
+                unknown_batt_labels.add(raw_tag)
+                continue
+            weight = 1.0 / len(resolved)
+            for lbl in resolved:
+                batt_terms_by_phase[lbl].append((weight, b))
+
+        for i, label in enumerate(self.phase_labels):
+            g_phase = self.param_load_forecast_phase[label] - self.param_pv_forecast_phase[label]
+            load_terms = load_terms_by_phase[label]
+            if load_terms:
+                g_phase = g_phase + cp.sum([w * p_deferrable[k] for w, k in load_terms])
+            batt_terms = batt_terms_by_phase[label]
+            if batt_terms:
+                g_phase = g_phase - cp.sum(
+                    [w * (p_sto_pos_list[b] + p_sto_neg_list[b]) for w, b in batt_terms]
+                )
+            if p_pv_curtailment is not None:
+                pv_phase_value = self.param_pv_forecast_phase[label].value
+                if pv_phase_value is None:
+                    pv_phase_value = np.zeros(n)
+                has_pv = np.abs(pv_forecast_total) > 1e-6
+                curtailment_share = np.where(
+                    has_pv, pv_phase_value / np.where(has_pv, pv_forecast_total, 1.0),
+                    1.0 / self.n_phases,
+                )
+                g_phase = g_phase + cp.multiply(curtailment_share, p_pv_curtailment)
+
+            max_import_arr = self._prepare_power_limit_array(
+                _phase_limit_scalar(
+                    self.plant_conf.get("maximum_power_from_grid_per_phase", 4000), i
+                ),
+                f"maximum_power_from_grid_per_phase[{label}]",
+                n,
+            )
+            max_export_arr = self._prepare_power_limit_array(
+                _phase_limit_scalar(
+                    self.plant_conf.get("maximum_power_to_grid_per_phase", 4000), i
+                ),
+                f"maximum_power_to_grid_per_phase[{label}]",
+                n,
+            )
+            constraints.append(g_phase <= max_import_arr)
+            constraints.append(g_phase >= -max_export_arr)
+
+        if unknown_load_labels:
+            self.logger.warning(
+                "load_phase contains phase label(s) %s not in the active phase set "
+                "%s (number_of_phases=%d) - those loads are excluded from the "
+                "per-phase power cap.",
+                sorted(unknown_load_labels),
+                self.phase_labels,
+                self.n_phases,
+            )
+        if unknown_batt_labels:
+            self.logger.warning(
+                "battery_phase contains phase label(s) %s not in the active phase "
+                "set %s (number_of_phases=%d) - those batteries are excluded from "
+                "the per-phase power cap.",
+                sorted(unknown_batt_labels),
+                self.phase_labels,
+                self.n_phases,
+            )
+
     def _inverter_power_curve(self, parameter_name: str, direction: str, index: int | None = None):
         """Return the validated (ac_points, dc_points) of one inverter curve, or None.
 
@@ -7351,16 +7713,1158 @@ class Optimization:
         )
         return max(THERMAL_FREE_GAIN_RELIEF, float(breach) * 1.5 + 10.0)
 
-    def _add_thermal_battery_constraints(self, constraints, k, data_opt, p_load):
+    def _resolve_boiler_hc_for_cop(self, k: int, hc: dict) -> dict:
+        """For a "hp_tank_zone" boiler coupled to a real heat-pump load
+        (boiler_coupled_heatpump_load_index) - same physical heat-pump unit,
+        just diverting some of its output to the DHW tank instead of/alongside
+        space heating - derive its COP from that heat pump's own
+        carnot_efficiency instead of the boiler's flat placeholder value, so
+        the same real-world efficiency factor applies to both. Deliberately
+        keeps the boiler's own supply_temperature/heating_curve unchanged
+        (the DHW tank's own target, typically higher than the space-heating
+        supply temperature, so pumping to it should still show a worse COP
+        than the coupled load's own).
+
+        Returns hc unchanged when boiler_type isn't "hp_tank_zone" (including
+        during a forced-resistive legionella cycle, where boiler_type is
+        temporarily "resistive" and the constant-efficiency branch of
+        resolve_thermal_battery_cop already applies regardless), when there's
+        no valid coupling configured, or when the coupled load has no
+        thermal_battery config with a carnot_efficiency to borrow.
+        """
+        if hc.get("boiler_type") != "hp_tank_zone":
+            return hc
+        coupled_idx = int(hc.get("coupled_heatpump_load_index", -1) or -1)
+        def_load_config = self.optim_conf.get("def_load_config", [])
+        if coupled_idx < 0 or coupled_idx == k or coupled_idx >= len(def_load_config):
+            return hc
+        coupled_hc = def_load_config[coupled_idx].get("thermal_battery")
+        if not coupled_hc or "carnot_efficiency" not in coupled_hc:
+            return hc
+        return {**hc, "carnot_efficiency": coupled_hc["carnot_efficiency"]}
+
+    def _get_clean_weather_col(
+        self, data_opt: pd.DataFrame, column: str, n: int, default: float = 0.0
+    ) -> np.ndarray:
+        """Generalizes _get_clean_outdoor_temp to any weather column (e.g.
+        wind_speed/dni/dhi). Falls back to a constant `default` array (never
+        raises) when the column is missing.
+        """
+        values = self._get_clean_list(column, data_opt)
+        if not values or all(x is None for x in values):
+            return np.full(n, default)
+        arr = np.array([default if (x is None or pd.isna(x)) else float(x) for x in values])
+        if len(arr) < n:
+            arr = np.concatenate((arr, np.full(n - len(arr), default)))
+        return arr[:n]
+
+    def _resolve_room_solar_irradiance(
+        self, data_opt: pd.DataFrame, hc: dict, n: int, window_area, blind_position: float
+    ) -> np.ndarray | None:
+        """Effective (shading-adjusted) solar irradiance for a physics-family
+        room's calculate_heating_demand_physics/calculate_thermal_balance_physics
+        call, replacing a raw GHI reading with a direct/diffuse decomposition
+        (utils.calculate_shaded_window_irradiance) - direct component only
+        ever attenuated by shading, diffuse never is.
+
+        Returns None when window_area isn't configured, matching the
+        existing "only compute solar if window_area is set" guard at every
+        call site.
+
+        Falls back to a raw GHI reading (pre-shading behaviour, no direct/
+        diffuse split) when "dni"/"dhi" columns aren't present in
+        ``data_opt`` - e.g. direct Optimization-level tests/callers that
+        only ever populate "ghi" and never ran through Forecast's own
+        DNI/DHI disaggregation.
+        """
+        if window_area is None:
+            return None
+        if "dni" not in data_opt.columns or "dhi" not in data_opt.columns:
+            if "ghi" not in data_opt.columns:
+                return None
+            return self._get_clean_weather_col(data_opt, "ghi", n, default=0.0)
+        dni_arr = self._get_clean_weather_col(data_opt, "dni", n, default=0.0)
+        dhi_arr = self._get_clean_weather_col(data_opt, "dhi", n, default=0.0)
+        elev_arr = self._get_clean_weather_col(data_opt, "solar_elevation", n, default=0.0)
+        blind_type = hc.get("blind_type", "none")
+        return utils.calculate_shaded_window_irradiance(
+            dni_arr, dhi_arr, float(blind_position), blind_type, elev_arr
+        )
+
+    def _get_self_learning_room_indices(self) -> dict[int, dict]:
+        """k -> hc["self_learning_dispatch"] for every thermal_battery load
+        that has a fitted self-learning dispatch model attached, or {}
+        entirely while a reference (RC) pass is being forced (see
+        _perform_two_pass_optimization) - during that pass
+        every room, flagged or not, must use its ordinary physics/simple
+        recurrence so a reference trajectory can be produced for the flagged
+        ones. A room stays on the physics/simple path (this returns nothing
+        for it) whenever heatpump_dispatch_model is arx_model but no
+        successful arx-model-refit has produced a model covering
+        it yet - utils.py logs a warning in that case, this does not.
+        """
+        if getattr(self, "_self_learning_force_rc_pass", False):
+            return {}
+        out: dict[int, dict] = {}
+        def_load_config = self.optim_conf.get("def_load_config", []) or []
+        for k, cfg in enumerate(def_load_config):
+            hc = cfg.get("thermal_battery") if isinstance(cfg, dict) else None
+            if isinstance(hc, dict) and hc.get("self_learning_dispatch"):
+                out[k] = hc["self_learning_dispatch"]
+        return out
+
+    def _get_rc_physics_room_indices(self) -> dict[int, dict]:
+        """k -> hc["rc_physics_dispatch"] for every thermal_battery load
+        that has a fitted RC-physics model attached
+        (heatpump_dispatch_model=rc_model + a successful rc-model-refit,
+        see utils.py::_append_room_thermal_loads), or {} entirely while a
+        reference pass is being forced - same
+        `_self_learning_force_rc_pass` flag the ARX model's own
+        indexer checks (see that method's own docstring): RC's own q_emit
+        update has the identical "duty times a live-state-dependent clamp"
+        nonlinearity, so it needs the same forced-reference-pass treatment,
+        not a second independent mechanism. A room stays on the physics/
+        simple path (this returns nothing for it) whenever
+        heatpump_dispatch_model is rc_model but no successful
+        rc-model-refit/tune has produced a model yet - utils.py logs a
+        warning in that case, this does not.
+        """
+        if getattr(self, "_self_learning_force_rc_pass", False):
+            return {}
+        out: dict[int, dict] = {}
+        def_load_config = self.optim_conf.get("def_load_config", []) or []
+        for k, cfg in enumerate(def_load_config):
+            hc = cfg.get("thermal_battery") if isinstance(cfg, dict) else None
+            if isinstance(hc, dict) and hc.get("rc_physics_dispatch"):
+                out[k] = hc["rc_physics_dispatch"]
+        return out
+
+    def _build_aggregate_heatpump_duty_expr(self):
+        """Aggregate heat-pump duty as a native CVXPY affine expression - the
+        live-solve equivalent of utils.compute_aggregate_heatpump_duty
+        (which computes the same ratio downstream, from an already-solved
+        plan's P_deferrable columns, for the hybrid/self-learning forecast
+        actions). Fed as BOTH the "duty" and "group_duty" feature for every
+        self-learning-flagged room's dispatch equation (see
+        _add_self_learning_dispatch_constraints's own docstring: these are
+        the exact same underlying signal in the training data this model
+        was actually fit on - a single whole-house heatpump_duty_sensor
+        reading, never a per-room one - so feeding the same expression into
+        both feature slots is faithful to the fit, not an approximation).
+
+        Membership mirrors room_load_indices/heatpump_dispatch_load_index
+        (utils.py::compute_aggregate_heatpump_duty's own definition) via the
+        heatpump_group_member marker utils.py::_append_room_thermal_loads
+        stamps on every room and the dispatch load, flag-independent -
+        deliberately not heatpump_room_shared_group (a single-room house has
+        shared_group=0 but still has exactly one physical pump needing this
+        signal, same rationale already documented for the downstream helper).
+
+        Deliberately NOT clipped to [0, 1] (clipping a decision-variable
+        expression is not affine, illegal inside an equality constraint) -
+        warns instead when a member's own nominal power could push the
+        ratio outside the [0, 1] range the model was actually trained on.
+        """
+        def_load_config = self.optim_conf.get("def_load_config", []) or []
+        members = [
+            k
+            for k, cfg in enumerate(def_load_config)
+            if isinstance(cfg, dict)
+            and isinstance(cfg.get("thermal_battery"), dict)
+            and cfg["thermal_battery"].get("heatpump_group_member")
+        ]
+        nominal = float(self.plant_conf.get("heatpump_nominal_power", 0.0) or 0.0)
+        if not members or nominal <= 0:
+            self.logger.warning(
+                "Self-learning dispatch: no heatpump_group_member loads found and/or "
+                "plant_conf['heatpump_nominal_power'] is not set (>0) - aggregate duty "
+                "cannot be computed."
+            )
+            return None
+        nominal_powers = self.optim_conf.get("nominal_power_of_deferrable_loads", [])
+        for m in members:
+            member_nominal = nominal_powers[m] if m < len(nominal_powers) else None
+            if isinstance(member_nominal, list):
+                member_nominal = max(member_nominal) if member_nominal else None
+            if member_nominal is not None and float(member_nominal) > nominal:
+                self.logger.warning(
+                    "Self-learning dispatch: load %d's own nominal_power_of_deferrable_loads "
+                    "(%.0f W) exceeds plant_conf['heatpump_nominal_power'] (%.0f W) - the "
+                    "aggregate duty ratio can exceed 1.0 for this load alone, outside the "
+                    "[0, 1] range the model was trained on. Consider heatpump_room_shared_group "
+                    "or correcting heatpump_nominal_power.",
+                    m,
+                    float(member_nominal),
+                    nominal,
+                )
+        p_deferrable = self.vars["p_deferrable"]
+        total = p_deferrable[members[0]]
+        for m in members[1:]:
+            total = total + p_deferrable[m]
+        return total / nominal
+
+    def _add_thermal_battery_bounds_and_penalty(
+        self,
+        constraints,
+        k,
+        hc,
+        predicted_temp_thermal,
+        required_len,
+        min_temps_param,
+        max_temps_param,
+        min_temperatures_list,
+        max_temperatures_list,
+        sense,
+        p_deferrable,
+    ):
+        """Shared tail end of self-learning/RC-physics dispatch constraint-
+        building: min/max temperature bounds, legionella hold, and the soft
+        overshoot/desired-temperature penalty. Operates purely on
+        predicted_temp_thermal/hc/self.param_thermal[k] - independent of
+        which equation produced predicted_temp_thermal, so both
+        _add_self_learning_dispatch_constraints and
+        _add_rc_physics_dispatch_constraints call this identically.
+
+        Deliberately a SEPARATE, simpler helper from
+        _add_thermal_battery_constraints's own inline bound_relief logic
+        (that method's comfort-relaxation mechanism is upstream-native and
+        more advanced) - ported faithfully from the fork rather than
+        retrofitted, since the physics/RC recurrence path already has its
+        own proven mechanism and this one deliberately doesn't touch it.
+
+        :return: penalty_term (cp.Expression or None)
+        """
+        comfort_penalty_terms: list = []
+        soft_pass = getattr(self, "_soft_comfort_bounds_pass", False)
+        if min_temps_param is not None:
+            if soft_pass:
+                slack_min = cp.Variable(required_len, nonneg=True, name=f"comfort_slack_min_{k}")
+                constraints.append(predicted_temp_thermal[1:] + slack_min[1:] >= min_temps_param[1:])
+                comfort_penalty_terms.append(slack_min[1:])
+            else:
+                constraints.append(predicted_temp_thermal[1:] >= min_temps_param[1:])
+        elif valid_indices := [
+            i
+            for i, v in enumerate(min_temperatures_list)
+            if v is not None and i < required_len and i > 0
+        ]:
+            limit_vals = np.array([min_temperatures_list[i] for i in valid_indices])
+            if soft_pass:
+                slack_min = cp.Variable(len(valid_indices), nonneg=True, name=f"comfort_slack_min_{k}")
+                constraints.append(predicted_temp_thermal[valid_indices] + slack_min >= limit_vals)
+                comfort_penalty_terms.append(slack_min)
+            else:
+                constraints.append(predicted_temp_thermal[valid_indices] >= limit_vals)
+
+        if max_temps_param is not None:
+            if soft_pass:
+                slack_max = cp.Variable(required_len, nonneg=True, name=f"comfort_slack_max_{k}")
+                constraints.append(predicted_temp_thermal[1:] - slack_max[1:] <= max_temps_param[1:])
+                comfort_penalty_terms.append(slack_max[1:])
+            else:
+                constraints.append(predicted_temp_thermal[1:] <= max_temps_param[1:])
+        elif valid_indices := [
+            i
+            for i, v in enumerate(max_temperatures_list)
+            if v is not None and i < required_len and i > 0
+        ]:
+            limit_vals = np.array([max_temperatures_list[i] for i in valid_indices])
+            if soft_pass:
+                slack_max = cp.Variable(len(valid_indices), nonneg=True, name=f"comfort_slack_max_{k}")
+                constraints.append(predicted_temp_thermal[valid_indices] - slack_max <= limit_vals)
+                comfort_penalty_terms.append(slack_max)
+            else:
+                constraints.append(predicted_temp_thermal[valid_indices] <= limit_vals)
+
+        # Legionella hard constraints when due (shared tanks only - rooms
+        # never set legionella_due, so this is a no-op for every room).
+        if bool(hc.get("legionella_due", False)):
+            legio_target = float(hc.get("legionella_target_temperature", 60.0))
+            hold_hours = float(hc.get("legionella_hold_hours", 0.0) or 0.0)
+            hold_steps = max(1, int(ceil(hold_hours / self.time_step)))
+            effective_hold_steps = min(hold_steps, required_len)
+            window_starts = required_len - effective_hold_steps + 1
+            y = cp.Variable(window_starts, boolean=True, name=f"legio_hold_{k}")
+            big_m = 100.0
+            constraints.append(cp.sum(y) == 1)
+            for t in range(window_starts):
+                window = predicted_temp_thermal[t : t + effective_hold_steps]
+                constraints.append(window >= legio_target - big_m * (1 - y[t]))
+
+        # Soft constraints (overshoot/desired/penalty) - same pattern as thermal_config
+        penalty_expr = 0
+        desired_temps_list = hc.get("desired_temperatures", [])
+        overshoot_temperature = hc.get("overshoot_temperature", None)
+        sense_coeff = 1 if sense == "heat" else -1
+
+        if desired_temps_list and overshoot_temperature is not None:
+            is_overshoot = cp.Variable(required_len, boolean=True, name=f"is_overshoot_tb_{k}")
+            big_m = 100
+
+            if sense == "heat":
+                constraints.append(
+                    predicted_temp_thermal - overshoot_temperature - (big_m * is_overshoot) <= 0
+                )
+                constraints.append(
+                    predicted_temp_thermal - overshoot_temperature + (big_m * (1 - is_overshoot))
+                    >= 0
+                )
+            else:
+                constraints.append(
+                    predicted_temp_thermal - overshoot_temperature - (-big_m * is_overshoot) >= 0
+                )
+                constraints.append(
+                    predicted_temp_thermal - overshoot_temperature + (-big_m * (1 - is_overshoot))
+                    <= 0
+                )
+
+            # Prevent heating when in overshoot - p_def_bin2 if semi-cont, else bound power.
+            if self.optim_conf["treat_deferrable_load_as_semi_cont"][k]:
+                p_def_bin2 = self.vars["p_def_bin2"][k]
+                constraints.append(is_overshoot[1:] + p_def_bin2[:-1] <= 1)
+            else:
+                nominal_power = self.optim_conf["nominal_power_of_deferrable_loads"][k]
+                if isinstance(nominal_power, list):
+                    nominal_power = max(nominal_power)
+                constraints.append(p_deferrable <= nominal_power * (1 - is_overshoot))
+
+            penalty_factor = hc.get("penalty_factor", 10)
+            if valid_indices := [
+                i
+                for i, val in enumerate(desired_temps_list)
+                if val is not None and i < required_len and i > 0
+            ]:
+                if k in self.param_thermal and "desired_temps" in self.param_thermal[k]:
+                    desired_temps_param = self.param_thermal[k]["desired_temps"]
+                    deviation = (
+                        predicted_temp_thermal[valid_indices] - desired_temps_param[valid_indices]
+                    ) * sense_coeff
+                else:
+                    des_temps = np.array([desired_temps_list[i] for i in valid_indices])
+                    deviation = (predicted_temp_thermal[valid_indices] - des_temps) * sense_coeff
+
+                penalty_expr = -cp.pos(-deviation * penalty_factor)
+
+        if comfort_penalty_terms:
+            penalty_expr = penalty_expr - _COMFORT_VIOLATION_PENALTY_PER_DEGREE * cp.sum(
+                cp.hstack(comfort_penalty_terms)
+            )
+
+        return None if isinstance(penalty_expr, int) else cp.sum(penalty_expr)
+
+    def _add_self_learning_dispatch_constraints(
+        self, constraints, k, hc, data_opt, def_init_temp, duty_expr, sl_neighbor_vars,
+        room_blind_positions=None, room_opening_open=None, room_door_open=None,
+    ):
+        """Dispatch equation for a room dispatched via
+        heatpump_dispatch_model=arx_model with a fitted model
+        (hc["self_learning_dispatch"], see
+        utils.py::_append_room_thermal_loads): the room's temperature
+        recurrence is the fitted ARX model's own equation
+        (emhass.thermal.arx_model._BASE_FEATURE_NAMES) instead
+        of the physics/RC conversion/COP recurrence in
+        _add_thermal_battery_constraints - volume/u_value/COP config is not
+        read at all here.
+
+        Reference trajectory (self._sl_reference_trajectories) falls back to
+        a flat start_temperature when the two-pass reference-capture pass
+        hasn't populated it yet (not ported in this round) - degrades the
+        linearization accuracy of the one genuine nonlinearity
+        (delta_supply/delta_env times duty) on the very first solve of a
+        duty change, never raises.
+        """
+        sl = hc["self_learning_dispatch"]
+        theta = dict(zip(sl["feature_names"], sl["theta"], strict=True))
+        n = self.num_timesteps
+        params = self.param_thermal.get(k, {})
+
+        start_temperature = (
+            def_init_temp[k]
+            if def_init_temp is not None and k < len(def_init_temp) and def_init_temp[k] is not None
+            else hc.get("start_temperature", 20.0)
+        )
+        start_temperature = float(start_temperature) if start_temperature is not None else 20.0
+        if "start_temp" in params:
+            params["start_temp"].value = start_temperature
+
+        predicted_temp_thermal = cp.Variable(n, name=f"temp_thermal_batt_{k}")
+        constraints.append(predicted_temp_thermal[0] == start_temperature)
+
+        if duty_expr is None:
+            raise ValueError(
+                f"Load {k}: self-learning dispatch requires plant_conf['heatpump_nominal_power'] "
+                "> 0 and at least one heatpump_group_member load (see "
+                "_build_aggregate_heatpump_duty_expr)."
+            )
+
+        outdoor_arr = self._get_clean_outdoor_temp(data_opt, n)
+        # Room supply/flow temperature: a flat per-room config constant here
+        # (hc["supply_temperature"]) - a v1 simplification versus whatever
+        # richer supply_temp signal this room's model may have actually been
+        # fit against.
+        supply_arr = np.full(n, float(hc.get("supply_temperature", 35.0)))
+        wind_arr = self._get_clean_weather_col(data_opt, "wind_speed", n, default=0.0)
+        dni_arr = self._get_clean_weather_col(data_opt, "dni", n, default=0.0)
+        dhi_arr = self._get_clean_weather_col(data_opt, "dhi", n, default=0.0)
+        cold_arr = (outdoor_arr < 2.0).astype(float)
+        wind_x_outdoor_arr = wind_arr * outdoor_arr
+        # Sun position, derived from the solar_elevation/solar_azimuth
+        # columns Forecast.compute_solar_angles already merges onto data_opt
+        # (degrees) - sin/cos of both are not separately fetched columns in
+        # this port, just computed here from the same two source columns the
+        # physics-family blind code (_resolve_room_solar_irradiance) already
+        # reads, so no new forecast-side plumbing is required.
+        elev_arr = self._get_clean_weather_col(data_opt, "solar_elevation", n, default=0.0)
+        az_arr = self._get_clean_weather_col(data_opt, "solar_azimuth", n, default=0.0)
+        sun_alt_sin_arr = np.sin(np.radians(elev_arr))
+        sun_az_sin_arr = np.sin(np.radians(az_arr))
+        sun_az_cos_arr = np.cos(np.radians(az_arr))
+        dni_x_sun_az_sin_arr = dni_arr * sun_az_sin_arr
+        dni_x_sun_az_cos_arr = dni_arr * sun_az_cos_arr
+        # Room's own live blind/shading position (0=open, 1=fully closed) -
+        # a slowly-changing external signal, held flat across the whole
+        # horizon rather than forecast, same simplification as supply_arr
+        # above. Falls back to hc["blind_type"]-independent hc.get("blind_position", 0.0)
+        # (= fully open = inert) when no live override was resolved for this
+        # room this solve (see command_line.py::_build_room_blind_positions).
+        blind_position = (
+            room_blind_positions[k]
+            if room_blind_positions is not None
+            and k < len(room_blind_positions)
+            and room_blind_positions[k] is not None
+            else float(hc.get("blind_position", 0.0))
+        )
+        blind_x_dni_arr = np.full(n, float(blind_position)) * dni_arr
+
+        room_ref = self._sl_reference_trajectories.get(k) if hasattr(self, "_sl_reference_trajectories") else None
+        if room_ref is None or len(room_ref) != n:
+            room_ref = np.full(n, start_temperature)
+        delta_supply_ref = np.clip(supply_arr[1:] - room_ref[:-1], a_min=0.0, a_max=None)
+        delta_env_ref = np.clip(room_ref[:-1] - outdoor_arr[1:], a_min=0.0, a_max=None)
+
+        # Live "window OR door is open right now" / "door is open right now"
+        # signals (not ported in this round - room_opening_open/room_door_open
+        # always None here, so these stay zero) - only ever affect the FIRST
+        # real predicted step when wired.
+        opening_open_k = (
+            room_opening_open is not None
+            and k < len(room_opening_open)
+            and bool(room_opening_open[k])
+        )
+        door_open_k = (
+            room_door_open is not None and k < len(room_door_open) and bool(room_door_open[k])
+        )
+        opening_now = np.zeros(n - 1)
+        if opening_open_k:
+            opening_now[0] = 1.0
+        door_now = np.zeros(n - 1)
+        if door_open_k:
+            door_now[0] = 1.0
+
+        rhs = theta.get("bias", 0.0)
+        rhs = rhs + theta.get("room_last", 0.0) * predicted_temp_thermal[:-1]
+        rhs = rhs + theta.get("duty", 0.0) * duty_expr[1:]
+        rhs = rhs + theta.get("delta_supply", 0.0) * delta_supply_ref
+        rhs = rhs + theta.get("duty_x_delta_supply", 0.0) * cp.multiply(delta_supply_ref, duty_expr[1:])
+        rhs = rhs + theta.get("delta_env", 0.0) * delta_env_ref
+        rhs = rhs + theta.get("duty_x_delta_env", 0.0) * cp.multiply(delta_env_ref, duty_expr[1:])
+        rhs = rhs + theta.get("cold_below_2c", 0.0) * cold_arr[1:]
+        rhs = rhs + theta.get("wind_speed", 0.0) * wind_arr[1:]
+        rhs = rhs + theta.get("wind_x_outdoor", 0.0) * wind_x_outdoor_arr[1:]
+        rhs = rhs + theta.get("dni", 0.0) * dni_arr[1:]
+        rhs = rhs + theta.get("dhi", 0.0) * dhi_arr[1:]
+        rhs = rhs + theta.get("sun_alt_sin", 0.0) * sun_alt_sin_arr[1:]
+        rhs = rhs + theta.get("dni_x_sun_az_sin", 0.0) * dni_x_sun_az_sin_arr[1:]
+        rhs = rhs + theta.get("dni_x_sun_az_cos", 0.0) * dni_x_sun_az_cos_arr[1:]
+        rhs = rhs + theta.get("blind_x_dni", 0.0) * blind_x_dni_arr[1:]
+        rhs = rhs + theta.get("opening_x_outdoor", 0.0) * (opening_now * delta_env_ref)
+        # group_duty is the SAME underlying signal as duty in every existing
+        # fit - feed the identical expression, not a second independent one.
+        rhs = rhs + theta.get("group_duty", 0.0) * duty_expr[1:]
+        for neighbor_name, neighbor_idx in sl.get("neighbor_indices", {}).items():
+            feature_name = f"neighbor_diff::{neighbor_name}"
+            if feature_name in theta and (k, neighbor_idx) in sl_neighbor_vars:
+                rhs = rhs + theta[feature_name] * sl_neighbor_vars[(k, neighbor_idx)][:-1]
+            door_feature_name = f"door_x_neighbor_diff::{neighbor_name}"
+            if door_feature_name in theta and (k, neighbor_idx) in sl_neighbor_vars:
+                rhs = rhs + theta[door_feature_name] * cp.multiply(
+                    door_now, sl_neighbor_vars[(k, neighbor_idx)][:-1]
+                )
+
+        constraints.append(predicted_temp_thermal[1:] == rhs)
+
+        sense = utils.normalize_heat_cool_mode(
+            hc.get("sense") or "heat", field_name="sense", context=f"Load {k} self_learning_dispatch"
+        )
+        min_temperatures_list = hc.get("min_temperatures", [])
+        max_temperatures_list = hc.get("max_temperatures", [])
+        min_temps_param = params.get("min_temps")
+        max_temps_param = params.get("max_temps")
+        if min_temps_param is not None and max_temps_param is not None:
+            min_temps_arr = self._pad_temp_array(min_temperatures_list, n, 18.0)
+            max_temps_arr = self._pad_temp_array(max_temperatures_list, n, 26.0)
+            min_temps_arr, max_temps_arr = self._relax_opening_temp_bounds(
+                min_temps_arr, max_temps_arr, opening_open_k
+            )
+            min_temps_param.value = min_temps_arr
+            max_temps_param.value = max_temps_arr
+        elif min_temps_param is not None:
+            min_temps_param.value = self._pad_temp_array(min_temperatures_list, n, 18.0)
+        elif max_temps_param is not None:
+            max_temps_param.value = self._pad_temp_array(max_temperatures_list, n, 26.0)
+
+        p_deferrable = self.vars["p_deferrable"][k]
+        penalty_term = self._add_thermal_battery_bounds_and_penalty(
+            constraints,
+            k,
+            hc,
+            predicted_temp_thermal,
+            n,
+            min_temps_param,
+            max_temps_param,
+            min_temperatures_list,
+            max_temperatures_list,
+            sense,
+            p_deferrable,
+        )
+        # No separate heating-demand quantity exists for a self-learning
+        # room (the model predicts temperature directly, no COP/conversion
+        # decomposition) - report zeros rather than a physically meaningless
+        # value for the heating_demand_heater{k} result column.
+        heating_demand_arr = np.zeros(n)
+        return predicted_temp_thermal, heating_demand_arr, None, penalty_term
+
+    def _add_self_learning_dispatch_milp_constraints(
+        self, constraints, k, hc, data_opt, def_init_temp, sl_neighbor_vars,
+        room_blind_positions=None, room_opening_open=None, room_door_open=None,
+    ):
+        """Exact-MILP dispatch equation for a room dispatched via
+        heatpump_dispatch_model=arx_model whose resolved heat pump unit
+        (heatpump_room_unit -> Heat Pump
+        Units, see utils.py::_load_heatpump_units) has control_mode ==
+        "weather_curve", and whose heat-source group has exactly one
+        member (see utils.py::
+        _append_room_thermal_loads's supply_temp_is_decision_variable
+        marker) - promotes supply/flow temperature to a genuine per-timestep
+        MILP decision variable, bounded by this room's own weather curve,
+        alongside a binary on/off for the shared heat source (avoiding
+        compressor short-cycling), instead of
+        _add_self_learning_dispatch_constraints's frozen-supply-temperature/
+        two-pass-reference-trajectory approach.
+
+        Two regressions from the SAME fitted ArxModel are
+        used here, both evaluated against LIVE (not reference-trajectory)
+        decision variables:
+
+        - hc["self_learning_dispatch"] (theta_temp, room-level): this
+          room's own temperature recurrence, exactly like
+          _add_self_learning_dispatch_constraints.
+        - hc["self_learning_dispatch_elec"] (theta_elec_, WHOLE-HOUSE
+          level, see arx_model.py's own module docstring):
+          predicts this heat source's total electric power draw. Wired in
+          as an EQUALITY constraint on p_deferrable[k] (this load's own
+          electric-power decision variable) rather than a separate
+          objective term - p_deferrable[k] is already priced by the
+          existing objective like any other deferrable load, so pinning it
+          to the model's own prediction is sufficient to make the
+          optimizer actually pay for whatever supply temperature it picks;
+          no separate cost-function wiring needed.
+
+        House-level feature quirk (see arx_model._physics_features
+        and command_line.py::refit_arx_model's
+        df_house_train construction): the whole-house training frame never
+        carries a room_temp, blind_position, opening_open or door_open
+        column (only each room's OWN per-room training frame does) - so at
+        both fit and predict time, the house-level model's "room_last"
+        feature is a constant 20.0 and its "blind_x_dni"/"opening_x_outdoor"
+        features are always exactly 0 (the flat 0.0 fallback multiplied
+        through). This method reproduces that convention exactly (a literal
+        20.0, and the two terms omitted) rather than substituting this
+        room's own live temperature/blind/opening signals, since
+        substituting them would be answering a question the model was never
+        fit to answer.
+
+        DCP legality, term by term, room equation: identical to
+        _add_self_learning_dispatch_constraints's own docstring for every
+        term this method shares with it - bias/weather/blind/opening/
+        neighbor terms are unchanged. delta_supply/delta_env are now LIVE
+        (room_last = predicted_temp_thermal[:-1], a real decision variable,
+        not a frozen reference array) - exact via _linearize_relu (one new
+        binary + 3 inequalities per timestep, replacing the old reference-
+        trajectory approximation for this room only).
+
+        delta_supply's PLAIN theta term (not just duty_x_delta_supply) is
+        gated through heat_source_on too, unlike delta_env's: supply_temp is
+        a free decision variable bounded only by the weather curve,
+        independent of heat_source_on, so an ungated plain delta_supply term
+        would let the solver buy "free" predicted warming (push supply_temp
+        toward the curve ceiling) at zero electricity cost while
+        heat_source_on=0 - extrapolating the fit far outside the small
+        residual delta_supply any real duty=0 training row ever showed. Gating
+        delta_supply itself makes a separate duty_x_delta_supply McCormick
+        step redundant (duty * (duty * delta_supply) == duty * delta_supply
+        for a binary) - both theta coefficients are folded onto the single
+        gated quantity instead. duty_x_delta_env is still its own separate
+        McCormick term, unchanged. All gating uses
+        _linearize_binary_times_continuous (McCormick-for-binary, 4
+        inequalities per timestep).
+
+        House equation: the same delta_supply/delta_env construction,
+        applied against a constant 20.0 in place of room_last (see quirk
+        above) - here the delta_supply exploit is structurally impossible
+        regardless of gating, since the ENTIRE predicted electric-power
+        value is gated through heat_source_on right before being pinned to
+        p_deferrable[k] (see below), so an ungated delta_supply term
+        upstream still multiplies out to exactly 0 while off. One more
+        _linearize_relu call reproduces the model's own predict_recursive's
+        `max(0.0, theta_elec_ @ features)` clip on the final predicted
+        power before that last gate.
+        """
+        sl_temp = hc["self_learning_dispatch"]
+        theta_temp = dict(zip(sl_temp["feature_names"], sl_temp["theta"], strict=True))
+        sl_elec = hc.get("self_learning_dispatch_elec")
+        if not sl_elec:
+            raise ValueError(
+                f"Load {k}: weather_curve exact-MILP dispatch requires "
+                "hc['self_learning_dispatch_elec'] (see utils.py::_append_room_thermal_loads) "
+                "- this should never be reached without it, since "
+                "supply_temp_is_decision_variable is only ever set alongside it."
+            )
+        theta_elec = dict(zip(sl_elec["feature_names"], sl_elec["theta"], strict=True))
+        n = self.num_timesteps
+        params = self.param_thermal.get(k, {})
+
+        start_temperature = (
+            def_init_temp[k]
+            if def_init_temp is not None and k < len(def_init_temp) and def_init_temp[k] is not None
+            else hc.get("start_temperature", 20.0)
+        )
+        start_temperature = float(start_temperature) if start_temperature is not None else 20.0
+        if "start_temp" in params:
+            params["start_temp"].value = start_temperature
+
+        predicted_temp_thermal = cp.Variable(n, name=f"temp_thermal_batt_{k}")
+        constraints.append(predicted_temp_thermal[0] == start_temperature)
+
+        outdoor_arr = self._get_clean_outdoor_temp(data_opt, n)
+
+        # Supply temperature: a genuine per-timestep decision variable,
+        # bounded below by the room's own configured floor and above by the
+        # weather curve's own recommended value for the current forecast
+        # outdoor temperature (apply_heating_curve, already clipped to
+        # [min_supply, max_supply]) - lets the optimizer run colder than the
+        # naive curve when comfort/price allow, but never hotter than what
+        # the curve says is actually needed right now.
+        heating_curve = hc["heating_curve"]
+        min_supply = float(heating_curve.get("min_supply", 25.0))
+        curve_anchor = utils.apply_heating_curve(heating_curve, outdoor_arr)
+        supply_temp = cp.Variable(n, name=f"supply_temp_{k}")
+        constraints.append(supply_temp >= min_supply)
+        constraints.append(supply_temp <= curve_anchor)
+
+        # Shared heat-source binary (single-member group this pass) -
+        # replaces the continuous aggregate_duty_expr this room would
+        # otherwise get from _build_aggregate_heatpump_duty_expr; feeds both
+        # the "duty" and "group_duty" feature slots below (same underlying
+        # signal, same convention _build_aggregate_heatpump_duty_expr's own
+        # docstring already documents for the continuous-duty path).
+        nominal_power = float(self.plant_conf.get("heatpump_nominal_power", 0.0) or 0.0)
+        if nominal_power <= 0:
+            raise ValueError(
+                f"Load {k}: weather_curve exact-MILP dispatch requires "
+                "plant_conf['heatpump_nominal_power'] > 0."
+            )
+        heat_source_on = cp.Variable(n, boolean=True, name=f"heat_source_on_{k}")
+        p_deferrable = self.vars["p_deferrable"][k]
+        constraints.append(p_deferrable <= nominal_power * heat_source_on)
+        duty_expr = heat_source_on
+
+        wind_arr = self._get_clean_weather_col(data_opt, "wind_speed", n, default=0.0)
+        dni_arr = self._get_clean_weather_col(data_opt, "dni", n, default=0.0)
+        dhi_arr = self._get_clean_weather_col(data_opt, "dhi", n, default=0.0)
+        cold_arr = (outdoor_arr < 2.0).astype(float)
+        wind_x_outdoor_arr = wind_arr * outdoor_arr
+        sun_alt_sin_arr = self._get_clean_weather_col(data_opt, "sun_alt_sin", n, default=0.0)
+        sun_az_sin_arr = self._get_clean_weather_col(data_opt, "sun_az_sin", n, default=0.0)
+        sun_az_cos_arr = self._get_clean_weather_col(data_opt, "sun_az_cos", n, default=0.0)
+        dni_x_sun_az_sin_arr = dni_arr * sun_az_sin_arr
+        dni_x_sun_az_cos_arr = dni_arr * sun_az_cos_arr
+        blind_position = (
+            room_blind_positions[k]
+            if room_blind_positions is not None
+            and k < len(room_blind_positions)
+            and room_blind_positions[k] is not None
+            else float(hc.get("blind_position", 0.0))
+        )
+        blind_x_dni_arr = np.full(n, float(blind_position)) * dni_arr
+
+        opening_open_k = (
+            room_opening_open is not None
+            and k < len(room_opening_open)
+            and bool(room_opening_open[k])
+        )
+        door_open_k = (
+            room_door_open is not None and k < len(room_door_open) and bool(room_door_open[k])
+        )
+        opening_now = np.zeros(n - 1)
+        if opening_open_k:
+            opening_now[0] = 1.0
+        door_now = np.zeros(n - 1)
+        if door_open_k:
+            door_now[0] = 1.0
+
+        # Generous fixed big-M bounds, matching OPENING_RELAX_MIN_TEMP/
+        # OPENING_RELAX_MAX_TEMP's own established convention elsewhere in
+        # this file of preferring a very loose, unquestionably-valid
+        # enclosure over a tightly-computed one - correctness of
+        # _linearize_relu/_linearize_binary_times_continuous only needs the
+        # bound to actually contain every feasible value, not to be tight.
+        temp_delta_bound = 150.0
+        elec_power_bound = max(5000.0, 5.0 * nominal_power)
+
+        # Room-level delta_supply/delta_env: LIVE (room_last is
+        # predicted_temp_thermal[:-1], a real decision variable this pass),
+        # unlike _add_self_learning_dispatch_constraints's reference-
+        # trajectory approximation.
+        room_last = predicted_temp_thermal[:-1]
+        delta_supply_expr = supply_temp[1:] - room_last
+        delta_supply, _ = _linearize_relu(
+            constraints, delta_supply_expr, -temp_delta_bound, temp_delta_bound, name=f"room{k}_dsup"
+        )
+        delta_env_expr = room_last - outdoor_arr[1:]
+        delta_env, _ = _linearize_relu(
+            constraints, delta_env_expr, -temp_delta_bound, temp_delta_bound, name=f"room{k}_denv"
+        )
+        # delta_supply (unlike delta_env below) MUST be gated through
+        # heat_source_on even for its plain (non-duty_x_) theta term, not
+        # just the cross term - supply_temp is a free decision variable
+        # bounded only by the weather curve, independent of heat_source_on,
+        # so an ungated plain "delta_supply" term would let the solver buy
+        # "free" predicted warming (raise supply_temp toward the curve
+        # ceiling) with zero electricity cost while heat_source_on=0,
+        # extrapolating the fit far outside the small residual delta_supply
+        # any real "duty=0" training row ever showed. delta_env has no
+        # equivalent exploit - it depends only on room_last (itself pinned
+        # by this same equation, not a free external lever) and the
+        # outdoor forecast, so it stays ungated, matching
+        # _add_self_learning_dispatch_constraints's own treatment. Gating
+        # delta_supply first makes a separate duty_x_delta_supply McCormick
+        # step redundant (duty * (duty * delta_supply) == duty * delta_supply
+        # for a binary) - both theta coefficients are folded onto the one
+        # gated quantity instead.
+        delta_supply_gated = _linearize_binary_times_continuous(
+            constraints, duty_expr[1:], delta_supply, 0.0, temp_delta_bound, name=f"room{k}_dsup_gated"
+        )
+        duty_x_delta_env = _linearize_binary_times_continuous(
+            constraints, duty_expr[1:], delta_env, 0.0, temp_delta_bound, name=f"room{k}_dxe"
+        )
+
+        rhs = theta_temp.get("bias", 0.0)
+        rhs = rhs + theta_temp.get("room_last", 0.0) * room_last
+        rhs = rhs + theta_temp.get("duty", 0.0) * duty_expr[1:]
+        rhs = rhs + (
+            theta_temp.get("delta_supply", 0.0) + theta_temp.get("duty_x_delta_supply", 0.0)
+        ) * delta_supply_gated
+        rhs = rhs + theta_temp.get("delta_env", 0.0) * delta_env
+        rhs = rhs + theta_temp.get("duty_x_delta_env", 0.0) * duty_x_delta_env
+        rhs = rhs + theta_temp.get("cold_below_2c", 0.0) * cold_arr[1:]
+        rhs = rhs + theta_temp.get("wind_speed", 0.0) * wind_arr[1:]
+        rhs = rhs + theta_temp.get("wind_x_outdoor", 0.0) * wind_x_outdoor_arr[1:]
+        rhs = rhs + theta_temp.get("dni", 0.0) * dni_arr[1:]
+        rhs = rhs + theta_temp.get("dhi", 0.0) * dhi_arr[1:]
+        rhs = rhs + theta_temp.get("sun_alt_sin", 0.0) * sun_alt_sin_arr[1:]
+        rhs = rhs + theta_temp.get("dni_x_sun_az_sin", 0.0) * dni_x_sun_az_sin_arr[1:]
+        rhs = rhs + theta_temp.get("dni_x_sun_az_cos", 0.0) * dni_x_sun_az_cos_arr[1:]
+        rhs = rhs + theta_temp.get("blind_x_dni", 0.0) * blind_x_dni_arr[1:]
+        # opening_now is a plain 0/1 numpy array but delta_env is now a live
+        # CVXPY expression (unlike _add_self_learning_dispatch_constraints's
+        # frozen delta_env_ref) - route through cp.multiply for the same
+        # array-times-Variable-slice legality reason door_x_neighbor_diff
+        # below already does.
+        rhs = rhs + theta_temp.get("opening_x_outdoor", 0.0) * cp.multiply(opening_now, delta_env)
+        rhs = rhs + theta_temp.get("group_duty", 0.0) * duty_expr[1:]
+        for neighbor_name, neighbor_idx in sl_temp.get("neighbor_indices", {}).items():
+            feature_name = f"neighbor_diff::{neighbor_name}"
+            if feature_name in theta_temp and (k, neighbor_idx) in sl_neighbor_vars:
+                rhs = rhs + theta_temp[feature_name] * sl_neighbor_vars[(k, neighbor_idx)][:-1]
+            door_feature_name = f"door_x_neighbor_diff::{neighbor_name}"
+            if door_feature_name in theta_temp and (k, neighbor_idx) in sl_neighbor_vars:
+                rhs = rhs + theta_temp[door_feature_name] * cp.multiply(
+                    door_now, sl_neighbor_vars[(k, neighbor_idx)][:-1]
+                )
+
+        constraints.append(predicted_temp_thermal[1:] == rhs)
+
+        # Whole-house electric-draw prediction (theta_elec_), reusing this
+        # room's live decision variables but the house-level feature
+        # convention described in this method's own docstring (constant
+        # 20.0 room_last, zero blind/opening contribution).
+        delta_supply_house_expr = supply_temp[1:] - 20.0
+        delta_supply_house, _ = _linearize_relu(
+            constraints, delta_supply_house_expr, -temp_delta_bound, temp_delta_bound,
+            name=f"house{k}_dsup",
+        )
+        delta_env_house_const = np.clip(20.0 - outdoor_arr[1:], a_min=0.0, a_max=None)
+        duty_x_delta_supply_house = _linearize_binary_times_continuous(
+            constraints, duty_expr[1:], delta_supply_house, 0.0, temp_delta_bound,
+            name=f"house{k}_dxs",
+        )
+        # delta_env_house_const involves no decision variable at all (it's
+        # a function of the outdoor forecast only, at the fixed constant
+        # room=20.0) - a plain numpy-times-Variable-slice product, already
+        # affine, no McCormick needed (unlike duty_x_delta_supply_house
+        # above, whose continuous factor DOES depend on supply_temp).
+        duty_x_delta_env_house = cp.multiply(delta_env_house_const, duty_expr[1:])
+
+        elec_rhs = theta_elec.get("bias", 0.0)
+        elec_rhs = elec_rhs + theta_elec.get("room_last", 0.0) * 20.0
+        elec_rhs = elec_rhs + theta_elec.get("duty", 0.0) * duty_expr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("delta_supply", 0.0) * delta_supply_house
+        elec_rhs = elec_rhs + theta_elec.get("duty_x_delta_supply", 0.0) * duty_x_delta_supply_house
+        elec_rhs = elec_rhs + theta_elec.get("delta_env", 0.0) * delta_env_house_const
+        elec_rhs = elec_rhs + theta_elec.get("duty_x_delta_env", 0.0) * duty_x_delta_env_house
+        elec_rhs = elec_rhs + theta_elec.get("cold_below_2c", 0.0) * cold_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("wind_speed", 0.0) * wind_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("wind_x_outdoor", 0.0) * wind_x_outdoor_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("dni", 0.0) * dni_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("dhi", 0.0) * dhi_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("sun_alt_sin", 0.0) * sun_alt_sin_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("dni_x_sun_az_sin", 0.0) * dni_x_sun_az_sin_arr[1:]
+        elec_rhs = elec_rhs + theta_elec.get("dni_x_sun_az_cos", 0.0) * dni_x_sun_az_cos_arr[1:]
+        # blind_x_dni/opening_x_outdoor: always exactly 0 at house level
+        # (see docstring) - the corresponding theta_elec_ coefficients, if
+        # any, are deliberately never applied.
+        elec_rhs = elec_rhs + theta_elec.get("group_duty", 0.0) * duty_expr[1:]
+
+        # Mirrors ArxModel.predict_recursive's own
+        # max(0.0, theta_elec_ @ features) clip.
+        predicted_elec, _ = _linearize_relu(
+            constraints, elec_rhs, -elec_power_bound, elec_power_bound, name=f"house{k}_elec"
+        )
+        # Gate the prediction through heat_source_on before pinning this
+        # load's own electric-power decision variable to it (t=1..n-1; t=0
+        # is the current/anchor step, left free like every other deferrable
+        # load - same convention _add_self_learning_dispatch_constraints
+        # already uses for duty[0], which likewise never drives any
+        # equation). Without this gate, a fitted bias/weather-term
+        # combination that doesn't land at exactly 0 when duty=0 (nothing
+        # forces a linear regression to fit that exactly) would conflict
+        # with the heat_source_on=0 => p_deferrable<=0 cap above and make
+        # the problem infeasible whenever the solver picks "off". Gating
+        # guarantees p_deferrable is exactly 0 when off regardless of fit
+        # noise - the physically correct answer (a compressor that isn't
+        # running draws no power) and a strict superset of what the
+        # p_deferrable <= nominal_power * heat_source_on cap above already
+        # enforces (kept anyway as an extra safety rail while on).
+        gated_predicted_elec = _linearize_binary_times_continuous(
+            constraints, duty_expr[1:], predicted_elec, 0.0, elec_power_bound, name=f"house{k}_gated_elec"
+        )
+        constraints.append(p_deferrable[1:] == gated_predicted_elec)
+
+        sense = utils.normalize_heat_cool_mode(
+            hc.get("sense") or "heat", field_name="sense", context=f"Load {k} self_learning_dispatch"
+        )
+        min_temperatures_list = hc.get("min_temperatures", [])
+        max_temperatures_list = hc.get("max_temperatures", [])
+        min_temps_param = params.get("min_temps")
+        max_temps_param = params.get("max_temps")
+        if min_temps_param is not None and max_temps_param is not None:
+            min_temps_arr = self._pad_temp_array(min_temperatures_list, n, 18.0)
+            max_temps_arr = self._pad_temp_array(max_temperatures_list, n, 26.0)
+            min_temps_arr, max_temps_arr = self._relax_opening_temp_bounds(
+                min_temps_arr, max_temps_arr, opening_open_k
+            )
+            min_temps_param.value = min_temps_arr
+            max_temps_param.value = max_temps_arr
+        elif min_temps_param is not None:
+            min_temps_param.value = self._pad_temp_array(min_temperatures_list, n, 18.0)
+        elif max_temps_param is not None:
+            max_temps_param.value = self._pad_temp_array(max_temperatures_list, n, 26.0)
+
+        penalty_term = self._add_thermal_battery_bounds_and_penalty(
+            constraints,
+            k,
+            hc,
+            predicted_temp_thermal,
+            n,
+            min_temps_param,
+            max_temps_param,
+            min_temperatures_list,
+            max_temperatures_list,
+            sense,
+            p_deferrable,
+        )
+        # Tiny tie-breaker nudge toward the lowest legal supply_temp,
+        # negligible relative to any real cost/comfort magnitude - with
+        # heat_source_on=0 gating everything supply_temp touches down to
+        # exactly 0 (see the delta_supply gating above), supply_temp itself
+        # is otherwise a genuinely free/indifferent variable while off, so
+        # an unregularized solve can report it sitting anywhere in
+        # [min_supply, curve_anchor], not just the floor. Without this, the
+        # published supply_temp_target_heater{k} column would swing to
+        # solver-degeneracy-driven, physically meaningless values during
+        # "off" timesteps - a confusing signal for a companion automation
+        # to read, even though it never affects cost or comfort.
+        # penalty_term is a signed (<= 0) term added directly to the
+        # Maximize objective, so subtracting a small positive multiple of
+        # supply_temp makes higher values marginally less attractive
+        # whenever nothing else already decides between them.
+        supply_temp_nudge = -1e-6 * cp.sum(supply_temp)
+        penalty_term = supply_temp_nudge if penalty_term is None else penalty_term + supply_temp_nudge
+        # Same rationale as _add_self_learning_dispatch_constraints: no
+        # separate heating-demand quantity exists for a self-learning room.
+        heating_demand_arr = np.zeros(n)
+        return predicted_temp_thermal, heating_demand_arr, None, penalty_term, supply_temp, heat_source_on
+
+    def _add_rc_physics_dispatch_constraints(
+        self, constraints, k, hc, data_opt, def_init_temp, duty_expr,
+        room_blind_positions=None, room_opening_open=None, room_door_open=None,
+        coupling_flow_vars=None,
+    ):
+        """Dispatch equation for a room dispatched via
+        heatpump_dispatch_model=rc_model with a fitted RC-physics model
+        (hc["rc_physics_dispatch"], see utils.py::_append_room_thermal_loads)
+        - the room's temperature recurrence is
+        thermal_mass_physics._simulate_open_loop's OWN 4-state
+        (T_air/T_mass/T_wall/Q_emit) equation, reformulated as CVXPY
+        constraints, instead of the physics/RC conversion/COP recurrence in
+        _add_thermal_battery_constraints or the ARX-model fitted equation
+        in _add_self_learning_dispatch_constraints.
+
+        Reference trajectory (self._rc_reference_trajectories) falls back to
+        a flat start_temperature when the two-pass reference-capture pass
+        hasn't populated it yet (not ported in this round) - same
+        documented degradation as the self-learning method's own
+        room_ref fallback.
+
+        coupling_flow_vars: same pre-created {(i, j): cp.Variable} dict
+        _add_thermal_battery_constraints's own room-coupling support would
+        take (not ported in this round - always None here, so this room's
+        own coupling_term is always 0, a no-op).
+        """
+        from emhass.thermal.thermal_mass_physics import (
+            _COP_REFERENCE_OUTDOOR_C,
+            DEFAULT_X0,
+            PARAM_NAMES,
+            _cop_carnot_vectorized,
+            _facade_poa_vectorized,
+            _facade_trig,
+        )
+
+        rc = hc["rc_physics_dispatch"]
+        if duty_expr is None:
+            raise ValueError(
+                f"Load {k}: RC-physics dispatch requires plant_conf['heatpump_nominal_power'] "
+                "> 0 and at least one heatpump_group_member load (see "
+                "_build_aggregate_heatpump_duty_expr)."
+            )
+
+        n = self.num_timesteps
+        p = rc.get("params", {}) or {}
+        param_values = [
+            float(p[name]) if name in p and p[name] is not None else float(DEFAULT_X0[i])
+            for i, name in enumerate(PARAM_NAMES)
+        ]
+        (
+            tau_emit, emit_gain, ua_base, ua_wind, _ua_wind_sin, _ua_wind_cos,
+            mass_tau, mass_gain, solar_gain, solar_alt_sin_gain, solar_alt_cos_gain,
+            solar_az_sin_gain, solar_az_cos_gain, bias, wall_tau, wall_solar_gain,
+            wall_to_mass_weight, door_open_extra_loss, window_solar_radiative_fraction,
+            facade_azimuth_deg, facade_tilt_deg,
+            _facade2_azimuth_deg, _facade2_tilt_deg, _facade3_azimuth_deg, _facade3_tilt_deg,
+            carnot_efficiency, _emitter_power_scale_w, cop_sensitivity,
+            _heatpump_capacity_ref_w, _heatpump_capacity_slope_w_per_c, _boiler_efficiency,
+        ) = param_values
+        # This room's dynamic opening channels (2nd+ configured openings) are
+        # deliberately NOT unpacked/simulated individually here (not ported
+        # in this round) - only door_open_extra_loss's own main effect is
+        # used below.
+        effective_opening_loss = float(door_open_extra_loss)
+
+        params = self.param_thermal.get(k, {})
+        start_temperature = (
+            def_init_temp[k]
+            if def_init_temp is not None and k < len(def_init_temp) and def_init_temp[k] is not None
+            else hc.get("start_temperature", 20.0)
+        )
+        start_temperature = float(start_temperature) if start_temperature is not None else 20.0
+        if "start_temp" in params:
+            params["start_temp"].value = start_temperature
+
+        outdoor_arr = self._get_clean_outdoor_temp(data_opt, n)
+        wind_arr = self._get_clean_weather_col(data_opt, "wind_speed", n, default=0.0)
+        ghi_arr = self._get_clean_weather_col(data_opt, "ghi", n, default=0.0)
+        dni_arr = self._get_clean_weather_col(data_opt, "dni", n, default=0.0)
+        dhi_arr = self._get_clean_weather_col(data_opt, "dhi", n, default=0.0)
+        elev_arr = self._get_clean_weather_col(data_opt, "solar_elevation", n, default=0.0)
+        az_arr = self._get_clean_weather_col(data_opt, "solar_azimuth", n, default=0.0)
+        sun_alt_sin_arr = np.sin(np.radians(elev_arr))
+        sun_alt_cos_arr = np.cos(np.radians(elev_arr))
+        sun_az_sin_arr = np.sin(np.radians(az_arr))
+        sun_az_cos_arr = np.cos(np.radians(az_arr))
+
+        cos_tilt, sin_tilt, cos_az, sin_az = _facade_trig(facade_azimuth_deg, facade_tilt_deg)
+        poa_arr = _facade_poa_vectorized(
+            ghi_arr, dni_arr, dhi_arr, sun_alt_sin_arr, sun_alt_cos_arr, sun_az_sin_arr, sun_az_cos_arr,
+            cos_tilt, sin_tilt, cos_az, sin_az,
+        )
+        # horizontal_weight/facade_weight are _simulate_open_loop's own
+        # hardcoded defaults (0.35/0.65), reused literally here for the same
+        # q_solar_i the fit itself was evaluated against.
+        q_solar_arr = np.maximum(0.0, 0.35 * ghi_arr + 0.65 * poa_arr) / 1000.0
+
+        wall_target_arr = outdoor_arr + wall_solar_gain * q_solar_arr
+        direction_loss_arr = np.maximum(0.0, ua_base + ua_wind * wind_arr)
+
+        blind_position = (
+            room_blind_positions[k]
+            if room_blind_positions is not None
+            and k < len(room_blind_positions)
+            and room_blind_positions[k] is not None
+            else float(hc.get("blind_position", 0.0))
+        )
+        opening_open_k = (
+            room_opening_open is not None and k < len(room_opening_open) and bool(room_opening_open[k])
+        )
+        door_open_k = (
+            room_door_open is not None and k < len(room_door_open) and bool(room_door_open[k])
+        )
+        door_now = np.zeros(n - 1)
+        if opening_open_k or door_open_k:
+            door_now[0] = 1.0
+        loss_coeff_sliced = direction_loss_arr[1:] + effective_opening_loss * door_now
+
+        solar_direction_gain_arr = (
+            solar_gain
+            + solar_alt_sin_gain * sun_alt_sin_arr
+            + solar_alt_cos_gain * sun_alt_cos_arr
+            + solar_az_sin_gain * sun_az_sin_arr
+            + solar_az_cos_gain * sun_az_cos_arr
+        )
+        window_solar_total_arr = (
+            np.maximum(0.0, solar_direction_gain_arr) * q_solar_arr * (1.0 - blind_position)
+        )
+        window_solar_convective_arr = (1.0 - window_solar_radiative_fraction) * window_solar_total_arr
+        window_solar_radiative_arr = window_solar_radiative_fraction * window_solar_total_arr
+
+        supply_arr = np.full(n, float(hc.get("supply_temperature", 35.0)))
+        air_ref = self._rc_reference_trajectories.get(k) if hasattr(self, "_rc_reference_trajectories") else None
+        if air_ref is None or len(air_ref) != n:
+            air_ref = np.full(n, start_temperature)
+        clamped_diff_ref = np.clip(supply_arr[1:] - air_ref[:-1], a_min=0.0, a_max=None)
+
+        cop_arr = _cop_carnot_vectorized(carnot_efficiency, supply_arr, outdoor_arr)
+        cop_ref_arr = _cop_carnot_vectorized(
+            carnot_efficiency, supply_arr, np.full(n, _COP_REFERENCE_OUTDOOR_C)
+        )
+        cop_scale_arr = np.clip(1.0 + cop_sensitivity * (cop_arr - cop_ref_arr), 0.1, None)
+        clamped_diff_ref = clamped_diff_ref * cop_scale_arr[1:]
+
+        T_air = cp.Variable(n, name=f"rc_air_{k}")
+        T_mass = cp.Variable(n, name=f"rc_mass_{k}")
+        T_wall = cp.Variable(n, name=f"rc_wall_{k}")
+        Q_emit = cp.Variable(n, name=f"rc_qemit_{k}")
+        constraints.append(T_air[0] == start_temperature)
+        constraints.append(T_mass[0] == start_temperature)
+        constraints.append(T_wall[0] == start_temperature)
+        constraints.append(Q_emit[0] == 0.0)
+
+        emit_alpha = float(np.clip(self.time_step / max(tau_emit, 1e-6), 0.0, 1.0))
+        mass_alpha = float(np.clip(self.time_step / max(mass_tau, 1e-6), 0.0, 1.0))
+        wall_alpha = float(np.clip(self.time_step / max(wall_tau, 1e-6), 0.0, 1.0))
+
+        emit_raw_expr = cp.multiply(duty_expr[1:], clamped_diff_ref)
+        constraints.append(Q_emit[1:] == Q_emit[:-1] + emit_alpha * (emit_raw_expr - Q_emit[:-1]))
+        constraints.append(T_wall[1:] == T_wall[:-1] + wall_alpha * (wall_target_arr[1:] - T_wall[:-1]))
+        mass_target_expr = T_air[:-1] + wall_to_mass_weight * (T_wall[1:] - T_air[:-1])
+        constraints.append(
+            T_mass[1:]
+            == T_mass[:-1]
+            + mass_alpha * (mass_target_expr - T_mass[:-1])
+            + self.time_step * window_solar_radiative_arr[1:]
+        )
+        d_air_dt_expr = (
+            emit_gain * Q_emit[1:]
+            + window_solar_convective_arr[1:]
+            - cp.multiply(loss_coeff_sliced, T_air[:-1] - outdoor_arr[1:])
+            + mass_gain * (T_mass[1:] - T_air[:-1])
+            + bias
+        )
+        # Room-to-room thermal coupling (not ported in this round -
+        # coupling_flow_vars is always None here, so coupling_term is 0).
+        coupling_term = 0
+        if coupling_flow_vars:
+            for (i, j), flow_var in coupling_flow_vars.items():
+                if i == k:
+                    coupling_term = coupling_term + flow_var[:-1]
+                elif j == k:
+                    coupling_term = coupling_term - flow_var[:-1]
+        constraints.append(
+            T_air[1:]
+            == T_air[:-1] + self.time_step * d_air_dt_expr - emit_gain * 1000.0 * coupling_term
+        )
+
+        sense = utils.normalize_heat_cool_mode(
+            hc.get("sense") or "heat", field_name="sense", context=f"Load {k} rc_physics_dispatch"
+        )
+        min_temperatures_list = hc.get("min_temperatures", [])
+        max_temperatures_list = hc.get("max_temperatures", [])
+        min_temps_param = params.get("min_temps")
+        max_temps_param = params.get("max_temps")
+        if min_temps_param is not None and max_temps_param is not None:
+            min_temps_arr = self._pad_temp_array(min_temperatures_list, n, 18.0)
+            max_temps_arr = self._pad_temp_array(max_temperatures_list, n, 26.0)
+            min_temps_arr, max_temps_arr = self._relax_opening_temp_bounds(
+                min_temps_arr, max_temps_arr, opening_open_k
+            )
+            min_temps_param.value = min_temps_arr
+            max_temps_param.value = max_temps_arr
+        elif min_temps_param is not None:
+            min_temps_param.value = self._pad_temp_array(min_temperatures_list, n, 18.0)
+        elif max_temps_param is not None:
+            max_temps_param.value = self._pad_temp_array(max_temperatures_list, n, 26.0)
+
+        p_deferrable = self.vars["p_deferrable"][k]
+        penalty_term = self._add_thermal_battery_bounds_and_penalty(
+            constraints,
+            k,
+            hc,
+            T_air,
+            n,
+            min_temps_param,
+            max_temps_param,
+            min_temperatures_list,
+            max_temperatures_list,
+            sense,
+            p_deferrable,
+        )
+        heating_demand_arr = np.zeros(n)
+        return T_air, heating_demand_arr, None, penalty_term
+
+    def _add_thermal_battery_constraints(
+        self, constraints, k, data_opt, p_load, room_blind_positions=None
+    ):
         """
         Handle constraints for thermal battery loads (Vectorized, Legacy Match).
         Uses cp.Parameter for runtime values to enable warm-starting on cache hits.
+
+        :param room_blind_positions: optional list indexed like def_load_config,
+            this room's live-resolved blind position (0=open..1=fully closed,
+            see command_line.py::_build_room_blind_positions) overriding
+            hc.get("blind_position", 0.0) for this solve only.
         """
         p_deferrable = self.vars["p_deferrable"][k]
 
         def_load_config = self.optim_conf["def_load_config"][k]
         hc = def_load_config["thermal_battery"]
         required_len = self.num_timesteps
+        blind_position_k = (
+            room_blind_positions[k]
+            if room_blind_positions is not None
+            and k < len(room_blind_positions)
+            and room_blind_positions[k] is not None
+            else float(hc.get("blind_position", 0.0))
+        )
 
         # Structural parameters (don't change between MPC iterations).
         # supply_temperature / efficiency / heating_curve requirement is
@@ -7393,21 +8897,24 @@ class Optimization:
         )
         sense_coeff = 1 if sense == "heat" else -1
 
-        # With none of the three demand models configured the code below reaches the
+        # With none of the four demand models configured the code below reaches the
         # degree-day call and dies on a bare KeyError('specific_heating_demand');
         # name the options instead. Unlike a shared tank, a single thermal_battery
         # with no demand model at all is never intentional, so this raises.
         physics_keys = ("u_value", "envelope_area", "ventilation_rate", "heated_volume")
         if not (
-            len(hc.get("draw_off_demand") or []) > 0
+            hc.get("custom_heating_demand_profile") is not None
+            or len(hc.get("draw_off_demand") or []) > 0
             or all(key in hc for key in physics_keys)
             or ("specific_heating_demand" in hc and "area" in hc)
         ):
             raise ValueError(
-                f"Load {k}: thermal_battery requires a demand model - 'draw_off_demand' "
-                "(hot-water profile), the physics keys 'u_value' + 'envelope_area' + "
-                "'ventilation_rate' + 'heated_volume', or 'specific_heating_demand' + "
-                "'area' (degree-day model); none is configured completely"
+                f"Load {k}: thermal_battery requires a demand model - "
+                "'custom_heating_demand_profile' (explicit per-step profile), "
+                "'draw_off_demand' (hot-water profile), the physics keys 'u_value' + "
+                "'envelope_area' + 'ventilation_rate' + 'heated_volume', or "
+                "'specific_heating_demand' + 'area' (degree-day model); none is "
+                "configured completely"
             )
 
         # Use parameterized values if available (enables warm-start on cache hit)
@@ -7427,7 +8934,8 @@ class Optimization:
             start_temp_float = float(params["start_temp"].value)
 
             # Compute and set derived parameter values
-            cops = utils.resolve_thermal_battery_cop(hc, outdoor_temp_arr, length=required_len)
+            cop_hc = self._resolve_boiler_hc_for_cop(k, hc)
+            cops = utils.resolve_thermal_battery_cop(cop_hc, outdoor_temp_arr, length=required_len)
             params["heatpump_cops"].value = np.array(cops)
 
             # Check for hot water tank mode (draw_off_demand present)
@@ -7436,7 +8944,26 @@ class Optimization:
             # consistent with the thermal dynamics equation where all energy terms are
             # in kWh: conversion * (COP * P_kW * dt_hours - demand_kWh - loss_kWh)
             hot_water = self._resolve_draw_off_demand(hc, base_loss, required_len)
-            if hot_water is not None:
+            # Explicit custom demand profile (e.g. a boiler's DHW draw-off
+            # forecast) takes priority over both the draw-off-demand tank
+            # mode and the physics/degree-day models below.
+            custom_demand = hc.get("custom_heating_demand_profile", None)
+            if custom_demand is not None:
+                demand_arr = np.array(custom_demand, dtype=float)
+                if len(demand_arr) < required_len:
+                    demand_arr = np.concatenate(
+                        (demand_arr, np.zeros(required_len - len(demand_arr)))
+                    )
+                losses = utils.calculate_thermal_loss_signed(
+                    outdoor_temperature_forecast=outdoor_temp_arr.tolist(),
+                    indoor_temperature=start_temp_float,
+                    base_loss=base_loss,
+                )
+                params["thermal_losses"].value = self._loss_kw_to_timestep_energy(
+                    np.array(losses[:required_len])
+                )
+                params["thermal_balance"].value = demand_arr[:required_len]
+            elif hot_water is not None:
                 params["heating_demand"].value, params["thermal_losses"].value = hot_water
                 params["thermal_balance"].value = params["heating_demand"].value
             else:
@@ -7464,12 +8991,9 @@ class Optimization:
                     internal_gains_factor = hc.get("internal_gains_factor", 0.0)
 
                     internal_gains_forecast = p_load if internal_gains_factor > 0 else None
-                    solar_irradiance = None
-                    if "ghi" in data_opt.columns and window_area is not None:
-                        vals = data_opt["ghi"].values
-                        if len(vals) < required_len:
-                            vals = np.concatenate((vals, np.zeros(required_len - len(vals))))
-                        solar_irradiance = vals[:required_len]
+                    solar_irradiance = self._resolve_room_solar_irradiance(
+                        data_opt, hc, required_len, window_area, blind_position_k
+                    )
 
                     balance = utils.calculate_thermal_balance_physics(
                         u_value=hc["u_value"],
@@ -7572,14 +9096,35 @@ class Optimization:
 
             outdoor_temp_arr = self._get_clean_outdoor_temp(data_opt, required_len)
 
+            cop_hc = self._resolve_boiler_hc_for_cop(k, hc)
             heatpump_cops = np.array(
-                utils.resolve_thermal_battery_cop(hc, outdoor_temp_arr, length=required_len)
+                utils.resolve_thermal_battery_cop(cop_hc, outdoor_temp_arr, length=required_len)
             )
 
             # Check for hot water tank mode (draw_off_demand present)
             # draw_off_demand units: kWh per timestep (see parameterized path comment)
             hot_water = self._resolve_draw_off_demand(hc, base_loss, required_len)
-            if hot_water is not None:
+            # Explicit custom demand profile takes priority over both draw-off
+            # tank mode and the physics/degree-day models below (see
+            # parameterized path comment).
+            custom_demand = hc.get("custom_heating_demand_profile", None)
+            if custom_demand is not None:
+                demand_arr = np.array(custom_demand, dtype=float)
+                if len(demand_arr) < required_len:
+                    demand_arr = np.concatenate(
+                        (demand_arr, np.zeros(required_len - len(demand_arr)))
+                    )
+                thermal_losses = self._loss_kw_to_timestep_energy(
+                    np.array(
+                        utils.calculate_thermal_loss_signed(
+                            outdoor_temperature_forecast=outdoor_temp_arr.tolist(),
+                            indoor_temperature=start_temp_float,
+                            base_loss=base_loss,
+                        )[:required_len]
+                    )
+                )
+                thermal_balance = demand_arr[:required_len]
+            elif hot_water is not None:
                 raw_demand, thermal_losses = hot_water
                 thermal_balance = raw_demand
             else:
@@ -7608,12 +9153,9 @@ class Optimization:
                     internal_gains_factor = hc.get("internal_gains_factor", 0.0)
 
                     internal_gains_forecast = p_load if internal_gains_factor > 0 else None
-                    solar_irradiance = None
-                    if "ghi" in data_opt.columns and window_area is not None:
-                        vals = data_opt["ghi"].values
-                        if len(vals) < required_len:
-                            vals = np.concatenate((vals, np.zeros(required_len - len(vals))))
-                        solar_irradiance = vals[:required_len]
+                    solar_irradiance = self._resolve_room_solar_irradiance(
+                        data_opt, hc, required_len, window_area, blind_position_k
+                    )
 
                     balance = utils.calculate_thermal_balance_physics(
                         u_value=hc["u_value"],
@@ -7842,6 +9384,32 @@ class Optimization:
                     constraints.append(beyond <= bound_relief[1:])
             else:
                 constraints.append(temp >= limit if lower else temp <= limit)
+
+        # Legionella hard constraints when due.
+        if bool(hc.get("legionella_due", False)):
+            legio_target = float(hc.get("legionella_target_temperature", 60.0))
+            hold_hours = float(hc.get("legionella_hold_hours", 0.0) or 0.0)
+            hold_steps = max(1, int(ceil(hold_hours / self.time_step)))
+            # Cap to the horizon: a hold duration longer than the horizon can't
+            # be fully satisfied, so this is a best-effort hold over whatever
+            # of the horizon is available instead of an infeasible window.
+            effective_hold_steps = min(hold_steps, required_len)
+            window_starts = required_len - effective_hold_steps + 1
+            # Require a single *contiguous* window of effective_hold_steps
+            # timesteps at or above target. Disinfection needs a sustained hold,
+            # not scattered timesteps that individually touch the target
+            # temperature. (cp.max(affine_vector) >= target is NOT DCP - max of
+            # an affine vector is convex, so a ">=" constraint on it is a
+            # non-convex disjunction CVXPY rejects; this boolean-window
+            # formulation - "at least one window qualifies" - is the DCP-safe
+            # way to express the same requirement, including the single-step
+            # hold_steps==1 case.)
+            y = cp.Variable(window_starts, boolean=True, name=f"legio_hold_{k}")
+            big_m = 100.0
+            constraints.append(cp.sum(y) == 1)
+            for t in range(window_starts):
+                window = predicted_temp_thermal[t : t + effective_hold_steps]
+                constraints.append(window >= legio_target - big_m * (1 - y[t]))
 
         # Return heating_demand array for result building
         heating_demand_arr = (
@@ -9561,6 +11129,69 @@ class Optimization:
         # A run that still owes minimum on-time (running_lb from min-on) is full steps.
         constraints.append(bin1 >= self.param_min_on_full_lb[k])
 
+    def _add_shared_heatpump_group_constraints(self, constraints: list) -> None:
+        """Cap the combined power of thermal_battery loads that share one
+        physical heat pump (heatpump_room_shared_group != 0), so N>2 rooms
+        can't jointly exceed the unit's real max output.
+
+        This is additive to (not a replacement for) the pairwise
+        coupled_heatpump_load_index/hp_shared_max_power mechanism used by
+        boilers, which remains correct for exactly 2 coupled loads.
+        """
+        def_load_config = self.optim_conf.get("def_load_config", [])
+        if not isinstance(def_load_config, list):
+            return
+        p_deferrable = self.vars["p_deferrable"]
+        groups: dict[int, list[int]] = {}
+        # Each room's own resolved unit nominal power (utils.py::
+        # _append_room_thermal_loads stamps thermal_cfg["heatpump_unit_nominal_power"]
+        # from heatpump_room_unit -> Heat Pump Units resolution) - a group's
+        # cap must use ITS OWN unit's capacity, not the whole house's
+        # aggregate (plant_conf["heatpump_nominal_power"] is now a SUM
+        # across every configured unit, wrong for this purpose in a
+        # multi-unit household).
+        group_unit_powers: dict[int, set[float]] = {}
+        for k, load_cfg in enumerate(def_load_config):
+            hc = load_cfg.get("thermal_battery") if isinstance(load_cfg, dict) else None
+            if not hc:
+                continue
+            group = int(hc.get("shared_power_group", 0) or 0)
+            if group != 0:
+                groups.setdefault(group, []).append(k)
+                unit_power = hc.get("heatpump_unit_nominal_power")
+                if unit_power is not None:
+                    group_unit_powers.setdefault(group, set()).add(float(unit_power))
+
+        for group, indices in groups.items():
+            if len(indices) < 2:
+                continue
+            unit_powers = group_unit_powers.get(group, set())
+            if len(unit_powers) > 1:
+                self.logger.warning(
+                    "Shared heat pump group %s: member rooms resolve to different "
+                    "heat pump units (%s W) - using the smallest for safety.",
+                    group,
+                    sorted(unit_powers),
+                )
+            if unit_powers:
+                heatpump_max_power = min(unit_powers)
+            else:
+                # No room in this group carries a resolved unit (e.g. a
+                # boiler-only group) - fall back to the aggregate, the same
+                # value this constraint always used before per-unit
+                # resolution existed.
+                heatpump_max_power = float(self.plant_conf.get("heatpump_nominal_power", 0.0) or 0.0)
+            if heatpump_max_power <= 0:
+                self.logger.warning(
+                    "Shared heat pump group %s has %d loads but no positive heat "
+                    "pump nominal power could be resolved for it - skipping group "
+                    "power cap.",
+                    group,
+                    len(indices),
+                )
+                continue
+            constraints.append(cp.sum([p_deferrable[k] for k in indices]) <= heatpump_max_power)
+
     def _add_deferrable_load_constraints(
         self,
         constraints,
@@ -9572,6 +11203,7 @@ class Optimization:
         def_init_temp,
         min_power_of_deferrable_loads,
         p_load,
+        room_blind_positions=None,
     ):
         """Master helper for all deferrable load constraints (Vectorized)."""
         p_deferrable = self.vars["p_deferrable"]
@@ -9601,6 +11233,27 @@ class Optimization:
         # skip loads that belong to a shared tank (handled after the loop)
         # and again by the is_thermal_battery check below.
         shared_tank_membership = self._load_shared_tank_membership()
+
+        # ARX-model/RC-physics dispatch: rooms with a fitted model attached
+        # (heatpump_dispatch_model=arx_model/rc_model + a successful refit,
+        # see utils.py::_append_room_thermal_loads) use their own fitted
+        # equation instead of the physics/RC recurrence below - {} for every
+        # config with no such room (the common case), so this is a no-op
+        # cost-wise. sl_neighbor_vars stays empty (room-to-room coupling not
+        # ported in this round), so every neighbor-diff term in a fitted
+        # ARX model's own equation is naturally inert.
+        sl_rooms = self._get_self_learning_room_indices()
+        rc_rooms = self._get_rc_physics_room_indices()
+        aggregate_duty_expr = (
+            self._build_aggregate_heatpump_duty_expr() if (sl_rooms or rc_rooms) else None
+        )
+        sl_neighbor_vars: dict = {}
+        # Populated only for a room whose thermal_battery dict has
+        # supply_temp_is_decision_variable=True (see
+        # _add_self_learning_dispatch_milp_constraints) - the per-timestep
+        # CVXPY supply-temperature decision variable for that room, keyed
+        # by load index k.
+        supply_temp_targets: dict[int, cp.Variable] = {}
 
         # Initialize max cost vector
         max_cost = self.optim_conf.get(
@@ -9710,15 +11363,60 @@ class Optimization:
                 and "thermal_battery" in self.optim_conf["def_load_config"][k]
                 and k not in shared_tank_membership
             ):
-                pred_temp, heat_demand, q_input_var, penalty_term = (
-                    self._add_thermal_battery_constraints(constraints, k, data_opt, p_load)
-                )
+                if k in sl_rooms:
+                    hc_k = self.optim_conf["def_load_config"][k]["thermal_battery"]
+                    if hc_k.get("supply_temp_is_decision_variable"):
+                        (
+                            pred_temp, heat_demand, q_input_var, penalty_term,
+                            supply_temp_var, _heat_source_on_var,
+                        ) = self._add_self_learning_dispatch_milp_constraints(
+                            constraints, k, hc_k, data_opt, def_init_temp,
+                            sl_neighbor_vars,
+                            room_blind_positions=room_blind_positions,
+                        )
+                        supply_temp_targets[k] = supply_temp_var
+                    else:
+                        pred_temp, heat_demand, q_input_var, penalty_term = (
+                            self._add_self_learning_dispatch_constraints(
+                                constraints, k, hc_k, data_opt, def_init_temp,
+                                aggregate_duty_expr, sl_neighbor_vars,
+                                room_blind_positions=room_blind_positions,
+                            )
+                        )
+                elif k in rc_rooms:
+                    hc_k = self.optim_conf["def_load_config"][k]["thermal_battery"]
+                    pred_temp, heat_demand, q_input_var, penalty_term = (
+                        self._add_rc_physics_dispatch_constraints(
+                            constraints, k, hc_k, data_opt, def_init_temp,
+                            aggregate_duty_expr,
+                            room_blind_positions=room_blind_positions,
+                        )
+                    )
+                else:
+                    pred_temp, heat_demand, q_input_var, penalty_term = (
+                        self._add_thermal_battery_constraints(
+                            constraints, k, data_opt, p_load,
+                            room_blind_positions=room_blind_positions,
+                        )
+                    )
                 predicted_temps[k] = pred_temp
                 heating_demands[k] = heat_demand
                 if q_input_var is not None:
                     q_inputs[k] = q_input_var
                 if penalty_term is not None:
                     penalty_terms_total += penalty_term
+
+                # Optional coupling between DHW and a shared heatpump power budget.
+                hc_coupling = self.optim_conf["def_load_config"][k]["thermal_battery"]
+                coupled_idx = int(hc_coupling.get("coupled_heatpump_load_index", -1) or -1)
+                shared_max = float(hc_coupling.get("hp_shared_max_power", 0.0) or 0.0)
+                if (
+                    shared_max > 0
+                    and coupled_idx >= 0
+                    and coupled_idx < self.optim_conf["number_of_deferrable_loads"]
+                    and coupled_idx != k
+                ):
+                    constraints.append(p_deferrable[k] + p_deferrable[coupled_idx] <= shared_max)
 
             # Detect special load types that have their own energy/operation constraints
             is_thermal_load = (
@@ -10277,7 +11975,9 @@ class Optimization:
         # after the solve (read via q_var.value in _build_results_dataframe).
         self.transfer_vars = transfer_vars
 
-        return predicted_temps, heating_demands, penalty_terms_total, q_inputs
+        self._add_shared_heatpump_group_constraints(constraints)
+
+        return predicted_temps, heating_demands, penalty_terms_total, q_inputs, supply_temp_targets
 
     def _add_deferrable_group_constraints(self, constraints, relaxed=False):
         """Add shared power budget and mutual exclusion constraints for deferrable load groups.
@@ -10473,6 +12173,7 @@ class Optimization:
         q_inputs=None,
         transfer_vars=None,
         p_pv_plants=None,
+        supply_temp_targets=None,
     ):
         """Build the final results DataFrame (Vectorized extraction).
 
@@ -10716,6 +12417,10 @@ class Optimization:
                 q_values = get_val(q_input_var)
                 opt_tp[f"q_input_heater{k}"] = np.round(q_values, 4)
 
+        if supply_temp_targets:
+            for k, supply_temp_var in supply_temp_targets.items():
+                opt_tp[f"supply_temp_target_heater{k}"] = np.round(get_val(supply_temp_var), 2)
+
         # Debug Columns
         if debug:
             for k in range(self.optim_conf["number_of_deferrable_loads"]):
@@ -10870,6 +12575,7 @@ class Optimization:
         pv_plant_inverters: list | None = None,
         battery_discharge_availability: float | list | None = None,
         soc_floor: list | None = None,
+        room_blind_positions: list | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform the actual optimization using Convex Programming (CVXPY).
@@ -10960,6 +12666,7 @@ class Optimization:
                 pv_plant_inverters=pv_plant_inverters,
                 battery_discharge_availability=battery_discharge_availability,
                 soc_floor=soc_floor,
+                room_blind_positions=room_blind_positions,
             )
 
     def _surplus_is_generation(self, p_pv) -> bool:
@@ -11005,6 +12712,244 @@ class Optimization:
         pv_plant_inverters: list | None = None,
         battery_discharge_availability: float | list | None = None,
         soc_floor: list | None = None,
+        room_blind_positions: list | None = None,
+    ) -> pd.DataFrame:
+        """Called under perform_optimization's lock. Delegates straight to
+        _perform_optimization_core UNLESS heatpump_dispatch_model is set to
+        arx_model (with a fitted self_learning_dispatch on at least one room)
+        or rc_model (with a fitted rc_physics_dispatch on at least one room)
+        - in that case a two-pass solve is required, see
+        _perform_two_pass_optimization for why (non-convex bilinear terms in
+        either fitted/physics model need a reference trajectory, itself only
+        obtainable from a solve).
+        """
+        sl_rooms = self._get_self_learning_room_indices()
+        rc_rooms = self._get_rc_physics_room_indices()
+        kwargs = {
+            "soc_init": soc_init,
+            "soc_final": soc_final,
+            "soc_target": soc_target,
+            "soc_target_timestep": soc_target_timestep,
+            "current_period_peak": current_period_peak,
+            "capacity_charge_window": capacity_charge_window,
+            "capacity_charge_consideration": capacity_charge_consideration,
+            "capacity_charge_current_interval_history": capacity_charge_current_interval_history,
+            "def_total_hours": def_total_hours,
+            "def_total_timestep": def_total_timestep,
+            "def_start_timestep": def_start_timestep,
+            "def_end_timestep": def_end_timestep,
+            "def_init_temp": def_init_temp,
+            "min_power_of_deferrable_loads": min_power_of_deferrable_loads,
+            "debug": debug,
+            "stage_times": stage_times,
+            "battery_availability": battery_availability,
+            "battery_discharge_energy_max": battery_discharge_energy_max,
+            "def_availability": def_availability,
+            "p_pv_plants": p_pv_plants,
+            "pv_plant_inverters": pv_plant_inverters,
+            "battery_discharge_availability": battery_discharge_availability,
+            "soc_floor": soc_floor,
+            "room_blind_positions": room_blind_positions,
+        }
+        if not sl_rooms and not rc_rooms:
+            return self._perform_optimization_core(
+                data_opt, p_pv, p_load, unit_load_cost, unit_prod_price, **kwargs
+            )
+        return self._perform_two_pass_optimization(
+            sl_rooms, rc_rooms, data_opt, p_pv, p_load, unit_load_cost, unit_prod_price, **kwargs
+        )
+
+    def _self_learning_needs_reference_pass(
+        self, sl_rooms: dict[int, dict], rc_rooms: dict[int, dict], required_len: int
+    ) -> bool:
+        """Whether a fresh reference (RC) pass is needed before the real
+        self-learning/RC-physics-driven solve, or whether the previous
+        solve's own output can be reused as this tick's reference
+        trajectory (see _perform_two_pass_optimization's docstring for why
+        reusing the model's own prior output is sound, not just an
+        optimization: predicted_temp_thermal[0] is re-pinned to a real
+        sensor reading every tick regardless via def_init_temp)."""
+        max_age = int(self.optim_conf.get("arx_model_dispatch_max_cache_age_solves", 6) or 0)
+        if max_age <= 0:
+            return True
+        if getattr(self, "_sl_last_solve_status", None) not in ("optimal", "optimal_inaccurate"):
+            return True
+        cache = getattr(self, "_sl_reference_trajectories", None) or {}
+        signatures = getattr(self, "_sl_reference_signature", None) or {}
+        for k, sl in sl_rooms.items():
+            ref = cache.get(k)
+            sig = (
+                required_len,
+                tuple(sl.get("feature_names", [])),
+                tuple(sorted(sl.get("neighbor_indices", {}).items())),
+            )
+            if ref is None or len(ref) != required_len or signatures.get(k) != sig:
+                return True
+        rc_cache = getattr(self, "_rc_reference_trajectories", None) or {}
+        rc_signatures = getattr(self, "_rc_reference_signature", None) or {}
+        for k, rc in rc_rooms.items():
+            ref = rc_cache.get(k)
+            sig = (required_len, tuple(sorted(rc.get("params", {}).items())))
+            if ref is None or len(ref) != required_len or rc_signatures.get(k) != sig:
+                return True
+        return getattr(self, "_sl_cache_solve_count", 0) >= max_age
+
+    def _capture_self_learning_reference(self, sl_rooms: dict[int, dict], required_len: int) -> None:
+        """Stash every flagged room's just-solved predicted_temp_thermal as
+        the reference trajectory for the next tick's bilinear-term
+        linearization (see _add_self_learning_dispatch_constraints)."""
+        self._sl_reference_trajectories = getattr(self, "_sl_reference_trajectories", {}) or {}
+        self._sl_reference_signature = getattr(self, "_sl_reference_signature", {}) or {}
+        predicted_temps = getattr(self, "predicted_temps", {}) or {}
+        for k, sl in sl_rooms.items():
+            var = predicted_temps.get(k)
+            if var is not None and getattr(var, "value", None) is not None:
+                self._sl_reference_trajectories[k] = np.array(var.value, dtype=float)
+                self._sl_reference_signature[k] = (
+                    required_len,
+                    tuple(sl.get("feature_names", [])),
+                    tuple(sorted(sl.get("neighbor_indices", {}).items())),
+                )
+        self._sl_last_solve_status = self.prob.status if self.prob is not None else None
+
+    def _capture_rc_physics_reference(self, rc_rooms: dict[int, dict], required_len: int) -> None:
+        """Stash every RC-physics-flagged room's just-solved
+        predicted_temp_thermal (T_air) as the reference trajectory for the
+        next tick's max(supply-air,0) linearization (see
+        _add_rc_physics_dispatch_constraints) - sibling of
+        _capture_self_learning_reference, same mechanism, keyed by the
+        room's own fitted params instead of feature_names/neighbor_indices."""
+        self._rc_reference_trajectories = getattr(self, "_rc_reference_trajectories", {}) or {}
+        self._rc_reference_signature = getattr(self, "_rc_reference_signature", {}) or {}
+        predicted_temps = getattr(self, "predicted_temps", {}) or {}
+        for k, rc in rc_rooms.items():
+            var = predicted_temps.get(k)
+            if var is not None and getattr(var, "value", None) is not None:
+                self._rc_reference_trajectories[k] = np.array(var.value, dtype=float)
+                self._rc_reference_signature[k] = (
+                    required_len,
+                    tuple(sorted(rc.get("params", {}).items())),
+                )
+
+    def _perform_two_pass_optimization(
+        self, sl_rooms: dict[int, dict], rc_rooms: dict[int, dict], data_opt, p_pv, p_load,
+        unit_load_cost, unit_prod_price, **kwargs,
+    ) -> pd.DataFrame:
+        """Two-pass solve for houses with heatpump_dispatch_model set to
+        arx_model or rc_model and at least one room with a fitted dispatch
+        model. Shared orchestrator for both model families - a room's fitted
+        model determines WHICH equation it dispatches through
+        (_add_self_learning_dispatch_constraints vs.
+        _add_rc_physics_dispatch_constraints), but both need the identical
+        reference-pass machinery below, so one orchestrator serves both
+        rather than two independent copies.
+
+        Why two passes: the ARX model's own duty_x_delta_supply/
+        duty_x_delta_env features, AND RC's own q_emit update
+        (duty * max(supply - air, 0)), are each a product of the room's OWN
+        dispatched-power decision and its OWN temperature decision - a
+        genuine bilinear (non-convex) term CVXPY cannot represent in an
+        equality constraint. The fix (successive linearization, a standard
+        MPC technique): evaluate just the temperature-dependent piece of
+        those terms against a REFERENCE temperature trajectory (plain
+        numpy, not a CVXPY expression) so they become fixed per-timestep
+        coefficients multiplying the (still fully live/decision-variable)
+        duty term - affine, solvable. Every other fitted/physics term is
+        genuinely affine already and needs no freezing - see
+        _add_self_learning_dispatch_constraints/_add_rc_physics_dispatch_constraints
+        for the term-by-term proof in each case.
+
+        Pass 1 (reference): forces every room - flagged or not, either
+        type - onto its ordinary physics/simple recurrence (today's exact,
+        unchanged behavior) by temporarily emptying
+        _get_self_learning_room_indices/_get_rc_physics_room_indices
+        (both keyed off the SAME `_self_learning_force_rc_pass` flag - one
+        forced pass serves both room types at once), purely to obtain a
+        temperature trajectory for the flagged rooms to linearize against.
+        Skipped when a still-valid cached trajectory exists from a recent
+        previous solve (see _self_learning_needs_reference_pass) - an MPC
+        loop calling this every few minutes should not double its solve
+        time on every single tick just to keep re-deriving a reference
+        that barely moves.
+
+        Pass 2 (real): flagged rooms now take their own dispatch branch,
+        using the reference (fresh or cached) to linearize their own
+        bilinear term(s); every other constraint (battery, PV, other
+        loads, comfort bounds) is identical to a normal solve. This pass's
+        own output becomes the reference for the NEXT call, which is a
+        better reference than pass 1's physics-model guess would be
+        (closer to what each room's own fitted/physics model actually
+        predicts) - a standard warm-started-linearization-point pattern.
+
+        Cost: forgoes CVXPY warm-starting entirely (both passes force
+        `self.prob = None`) for the whole shared problem (not just the
+        flagged rooms) on every call that needs a fresh pass 1 - explicit,
+        documented, and only ever paid by installs that opt into either
+        feature.
+        """
+        required_len = len(data_opt)
+        stage_times = kwargs.get("stage_times")
+        if self._self_learning_needs_reference_pass(sl_rooms, rc_rooms, required_len):
+            self.logger.info(
+                "Two-pass dispatch: running reference (physics-model) pass for self-learning "
+                "room(s) %s and/or RC-physics room(s) %s before the real solve.",
+                list(sl_rooms), list(rc_rooms),
+            )
+            self._self_learning_force_rc_pass = True
+            self.prob = None
+            ref_stage_times = {} if stage_times is not None else None
+            ref_kwargs = dict(kwargs)
+            ref_kwargs["stage_times"] = ref_stage_times
+            self._perform_optimization_core(
+                data_opt, p_pv, p_load, unit_load_cost, unit_prod_price, **ref_kwargs
+            )
+            if stage_times is not None and ref_stage_times:
+                stage_times["optim_solve.two_pass_reference_pass"] = sum(ref_stage_times.values())
+            self._capture_self_learning_reference(sl_rooms, required_len)
+            self._capture_rc_physics_reference(rc_rooms, required_len)
+            self._sl_cache_solve_count = 0
+
+        self._self_learning_force_rc_pass = False
+        self.prob = None
+        final_res = self._perform_optimization_core(
+            data_opt, p_pv, p_load, unit_load_cost, unit_prod_price, **kwargs
+        )
+        self._capture_self_learning_reference(sl_rooms, required_len)
+        self._capture_rc_physics_reference(rc_rooms, required_len)
+        self._sl_cache_solve_count = getattr(self, "_sl_cache_solve_count", 0) + 1
+        return final_res
+
+    def _perform_optimization_core(
+        self,
+        data_opt: pd.DataFrame,
+        p_pv: np.array,
+        p_load: np.array,
+        unit_load_cost: np.array,
+        unit_prod_price: np.array,
+        soc_init: float | list | None = None,
+        soc_final: float | list | None = None,
+        soc_target: float | list | None = None,
+        soc_target_timestep: int | list | None = None,
+        current_period_peak: float | None = None,
+        capacity_charge_window: list | None = None,
+        capacity_charge_consideration: list | None = None,
+        capacity_charge_current_interval_history: list | None = None,
+        def_total_hours: list | None = None,
+        def_total_timestep: list | None = None,
+        def_start_timestep: list | None = None,
+        def_end_timestep: list | None = None,
+        def_init_temp: list | None = None,
+        min_power_of_deferrable_loads: list | None = None,
+        debug: bool | None = False,
+        stage_times: dict[str, float] | None = None,
+        battery_availability: float | list | None = None,
+        battery_discharge_energy_max: float | list | None = None,
+        def_availability: float | list | None = None,
+        p_pv_plants: pd.DataFrame | None = None,
+        pv_plant_inverters: list | None = None,
+        battery_discharge_availability: float | list | None = None,
+        soc_floor: list | None = None,
+        room_blind_positions: list | None = None,
     ) -> pd.DataFrame:
         _build_start_perf = time.perf_counter() if stage_times is not None else 0.0
         # Opt-in coordinator backend (emhass.coordinator): the devices are planned as separate
@@ -11105,6 +13050,14 @@ class Optimization:
             # Re-initialize Parameters with new shape
             self.param_pv_forecast = cp.Parameter(current_n, name="pv_forecast")
             self.param_load_forecast = cp.Parameter(current_n, name="load_forecast")
+            self.param_load_forecast_phase = {
+                lbl: cp.Parameter(current_n, name=f"load_forecast_{lbl}")
+                for lbl in self.phase_labels
+            }
+            self.param_pv_forecast_phase = {
+                lbl: cp.Parameter(current_n, nonneg=True, name=f"pv_forecast_{lbl}")
+                for lbl in self.phase_labels
+            }
             self.param_load_cost = cp.Parameter(current_n, name="load_cost")
             self.param_load_cost_pos = cp.Parameter(current_n, nonneg=True, name="load_cost_pos")
             self.param_export_ceiling = cp.Parameter(current_n, nonneg=True, name="export_ceiling")
@@ -11475,6 +13428,26 @@ class Optimization:
         # Parameter Updates
         self.param_pv_forecast.value = p_pv
         self.param_load_forecast.value = p_load
+        # Per-phase load/PV, only when the feature is active (self.phase_labels
+        # is only ever non-empty when number_of_phases > 1 - see __init__).
+        # Columns are optional (data_opt.get pattern, same as ghi/wind_speed
+        # elsewhere) - missing on this particular call degrades to 0 rather
+        # than raising, matching _add_phase_balance_constraints' own "safe
+        # direction of incompleteness" behavior for that phase's uncontrolled
+        # load/PV share.
+        for lbl in self.phase_labels:
+            load_col = f"p_load_phase_{lbl}"
+            pv_col = f"p_pv_phase_{lbl}"
+            self.param_load_forecast_phase[lbl].value = (
+                data_opt[load_col].to_numpy(dtype=float)
+                if load_col in data_opt.columns
+                else np.zeros(self.num_timesteps)
+            )
+            self.param_pv_forecast_phase[lbl].value = (
+                data_opt[pv_col].to_numpy(dtype=float)
+                if pv_col in data_opt.columns
+                else np.zeros(self.num_timesteps)
+            )
         self.param_load_cost.value = unit_load_cost
         self.param_load_cost_pos.value = np.maximum(np.asarray(unit_load_cost, dtype=float), 0.0)
         if self.n_inv > 1:
@@ -12457,6 +14430,7 @@ class Optimization:
             self._add_main_power_balance_constraints(constraints)
             self._add_hybrid_inverter_constraints(constraints, inv_stress_conf)
             self._add_battery_constraints(constraints, batt_stress_conf)
+            self._add_phase_balance_constraints(constraints)
 
             if self.n_inv == 1 and self.plant_conf["compute_curtailment"]:
                 constraints.append(self.vars["p_pv_curtailment"] <= self.param_pv_forecast)
@@ -12468,7 +14442,10 @@ class Optimization:
                 )
 
             # Deferrable Loads
-            self.predicted_temps, self.heating_demands, penalty_terms_total, self.q_inputs = (
+            (
+                self.predicted_temps, self.heating_demands, penalty_terms_total,
+                self.q_inputs, self.supply_temp_targets,
+            ) = (
                 self._add_deferrable_load_constraints(
                     constraints,
                     data_opt,
@@ -12479,6 +14456,7 @@ class Optimization:
                     def_init_temp,
                     min_power_of_deferrable_loads,
                     p_load_gains,
+                    room_blind_positions=room_blind_positions,
                 )
             )
 
@@ -12527,6 +14505,7 @@ class Optimization:
         predicted_temps = self.predicted_temps
         heating_demands = self.heating_demands
         q_inputs = self.q_inputs
+        supply_temp_targets = self.supply_temp_targets
 
         # Solver Configuration
         solver_opts = {"verbose": False}
@@ -12963,6 +14942,12 @@ class Optimization:
                     self._add_hybrid_inverter_constraints(constraints_relaxed, inv_stress_conf)
                 if self.optim_conf.get("set_use_battery", False):
                     self._add_battery_constraints(constraints_relaxed, batt_stress_conf)
+                # Kept hard even under relaxation - silently allowing a fuse
+                # overload just to "find a solution" defeats the point of this
+                # feature; a genuinely infeasible per-phase configuration should
+                # surface as an infeasibility on both the MILP and relaxed-LP
+                # attempts, not a silently-dangerous plan.
+                self._add_phase_balance_constraints(constraints_relaxed)
 
                 if self.n_inv == 1 and self.plant_conf["compute_curtailment"]:
                     constraints_relaxed.append(
@@ -12979,7 +14964,7 @@ class Optimization:
                 # used by this run's extraction; the instance attributes keep the
                 # build-time artifacts paired with the cached problem (issue #1048).
                 self._relaxed_rebuild = True
-                predicted_temps, heating_demands, penalty_terms_total, q_inputs = (
+                predicted_temps, heating_demands, penalty_terms_total, q_inputs, supply_temp_targets = (
                     self._add_deferrable_load_constraints(
                         constraints_relaxed,
                         data_opt,
@@ -12990,6 +14975,7 @@ class Optimization:
                         def_init_temp,
                         min_power_of_deferrable_loads,
                         p_load_gains,
+                        room_blind_positions=room_blind_positions,
                     )
                 )
 
@@ -13127,6 +15113,7 @@ class Optimization:
             q_inputs=q_inputs,
             transfer_vars=solved_transfer_vars,
             p_pv_plants=p_pv_plants,
+            supply_temp_targets=supply_temp_targets,
         )
         if fallback_reason:
             _with_backend(results_df, backend, fallback_reason, _remote_columns(self))
@@ -13226,6 +15213,7 @@ class Optimization:
         current_period_peak: float | list | None = None,
         p_pv_plants: pd.DataFrame | None = None,
         pv_plant_inverters: list | None = None,
+        room_blind_positions: list | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform a day-ahead optimization task using real forecast data. \
@@ -13302,6 +15290,7 @@ class Optimization:
             stage_times=stage_times,
             p_pv_plants=p_pv_plants,
             pv_plant_inverters=pv_plant_inverters,
+            room_blind_positions=room_blind_positions,
         )
         return self.opt_res
 
@@ -13331,6 +15320,7 @@ class Optimization:
         pv_plant_inverters: list | None = None,
         battery_discharge_availability: float | list | None = None,
         soc_floor: list | None = None,
+        room_blind_positions: list | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform a naive approach to a Model Predictive Control (MPC). \
@@ -13553,6 +15543,7 @@ class Optimization:
             pv_plant_inverters=pv_plant_inverters,
             battery_discharge_availability=battery_discharge_availability,
             soc_floor=soc_floor,
+            room_blind_positions=room_blind_positions,
         )
         return self.opt_res
 

@@ -78,6 +78,15 @@ _KNOWN_TYPE_MISMATCHES = frozenset(
         "inverter_efficiency_ac_dc",
         "inverter_stress_cost",
         "compute_curtailment",
+        # declared array.int/array.select because they accept a list of one entry
+        # per phase (number_of_phases) or per battery (number_of_batteries), via
+        # check_phase_array_params's scalar-or-exact-length-list broadcast - same
+        # pattern as the battery_*/inverter_* blocks above. count == 1 is a true
+        # no-op (a scalar stays a scalar), so the default stays a bare scalar and
+        # keeps existing single-phase/single-battery configs byte-identical.
+        "maximum_power_from_grid_per_phase",
+        "maximum_power_to_grid_per_phase",
+        "battery_phase",
     }
 )
 
@@ -93,6 +102,7 @@ _NON_SCALAR_INPUT_TYPES = frozenset(
         "array.boolean",
         "array.time",
         "array.array.float",
+        "array.select",
         "object",
     }
 )
@@ -112,6 +122,7 @@ _INPUT_TYPE_TO_PY_TYPES: dict[str, tuple[type, ...]] = {
     "array.boolean": (list, type(None)),
     "array.time": (list, type(None)),
     "array.array.float": (list, type(None)),
+    "array.select": (list, type(None)),
     "object": (dict, type(None)),
 }
 

@@ -64,6 +64,56 @@ const DEFERRABLE_ARRAY_PARAMS = [
   "end_timesteps_of_each_deferrable_load",
 ];
 
+// The per-boiler array params in the "Boiler" section whose cardinality is
+// driven by number_of_boilers (mirrors BATTERY_ARRAY_PARAMS/number_of_batteries
+// above). boiler_temp_sensor/boiler_target_temp_sensor/boiler_power_sensor are
+// scalar (one sensor set for all boilers), not per-index, so they're excluded.
+const BOILER_ARRAY_PARAMS = [
+  "boiler_names",
+  "boiler_phase",
+  "boiler_type",
+  "boiler_nominal_power",
+  "boiler_volume_l",
+  "boiler_supply_temperature",
+  "boiler_start_temperature",
+  "boiler_target_temperature",
+  "boiler_min_temperature",
+  "boiler_max_temperature",
+  "boiler_loss_factor",
+  "boiler_dhw_draw_kwh_forecast",
+  "boiler_legionella_interval_days",
+  "boiler_legionella_target_temp",
+  "boiler_legionella_hold_hours",
+  "boiler_legionella_last_run_iso",
+  "boiler_legionella_force_resistive",
+  "boiler_coupled_heatpump_load_index",
+  "boiler_hp_shared_max_power",
+  "boiler_uncertainty_margin_kwh",
+];
+
+// The per-charger array params in the "EV Charging" section whose
+// cardinality is driven by number_of_ev_chargers (mirrors
+// BOILER_ARRAY_PARAMS/number_of_boilers above).
+const EV_CHARGER_ARRAY_PARAMS = [
+  "ev_charger_names",
+  "ev_phase_mode",
+  "ev_charger_phase",
+  "ev_charge_mode_service",
+  "ev_phase_select_entity",
+  "ev_charge_mode_stopped_value",
+  "ev_charge_mode_fast_value",
+  "ev_charge_mode_eco_value",
+  "ev_charge_mode_ecoplus_value",
+  "ev_charge_mode_variable_value",
+  "ev_phase_select_value_1_phase",
+  "ev_phase_select_value_3_phase",
+  "ev_phase_select_value_auto",
+  "ev_charge_power_min_1_phase",
+  "ev_charge_power_max_1_phase",
+  "ev_charge_power_min_3_phase",
+  "ev_charge_power_max_3_phase",
+];
+
 //#1150: the per-inverter list params in the "System" section whose length is
 //driven by number_of_inverters (mirrors BATTERY_ARRAY_PARAMS/number_of_batteries
 //above). They are the same lists as INVERTER_CAP_PARAMS and
@@ -284,6 +334,126 @@ function getListTemplate() {
 }
 
 //load list configuration view
+const AUTO_LOAD_SOURCE_MARKERS = new Set([
+  "room_auto",
+  "heatpump_dispatch_auto",
+  "ev_auto",
+  "boiler_auto",
+]);
+
+function getAutoAppendedLoadIndices(config) {
+  const entries = Array.isArray(config && config.def_load_config) ? config.def_load_config : [];
+  const skip = new Set();
+  entries.forEach((entry, index) => {
+    if (!entry || typeof entry !== "object") return;
+    const marker = entry._source || (entry.thermal_battery && entry.thermal_battery._source);
+    if (AUTO_LOAD_SOURCE_MARKERS.has(marker)) skip.add(index);
+  });
+  return skip;
+}
+
+function setupIndexedSectionTabs(sectionId, countParamId, tabLabelPrefix, namesParamId = null, targetParamIds = null, onActivate = null, skipIndices = null) {
+  const section = document.getElementById(sectionId);
+  if (!section) return;
+
+  const body = section.getElementsByClassName("section-body")[0];
+  // Needs a real element (querySelector/querySelectorAll/insertBefore) - a
+  // minimal test stand-in that only models accumulated innerHTML has nothing
+  // to attach a live, clickable sub-tab bar to; skip the enhancement there
+  // rather than throwing (every real browser DOM supports all of these).
+  if (!body || typeof body.querySelector !== "function" || typeof body.insertBefore !== "function") {
+    return;
+  }
+
+  const countElement = document.getElementById(countParamId);
+  if (!countElement) return;
+
+  const count = Math.max(1, Number.parseInt(countElement.value || "1"));
+  const skip = skipIndices || new Set();
+
+  const oldTabs = body.querySelector(".subtabs-bar.indexed-tabs");
+  if (oldTabs) oldTabs.remove();
+
+  const tabsBar = document.createElement("div");
+  tabsBar.className = "subtabs-bar indexed-tabs";
+
+  const namesElement = namesParamId ? document.getElementById(namesParamId) : null;
+  const getNameAtIndex = (index) => {
+    if (!namesElement) return `${tabLabelPrefix} ${index + 1}`;
+    const nameInputs = Array.from(namesElement.querySelectorAll(".param_input"));
+    if (!nameInputs.length) return `${tabLabelPrefix} ${index + 1}`;
+    const nameValue = (nameInputs[index] && nameInputs[index].value) ? nameInputs[index].value.trim() : "";
+    return nameValue || `${tabLabelPrefix} ${index + 1}`;
+  };
+
+  // Reads each button's own recorded array index (dataset.index) rather
+  // than its position within tabsBar - once skipped indices leave gaps,
+  // the two are no longer the same number.
+  const updateTabLabels = () => {
+    Array.from(tabsBar.querySelectorAll(".subtab-btn")).forEach((btn) => {
+      btn.textContent = getNameAtIndex(Number.parseInt(btn.dataset.index, 10));
+    });
+  };
+
+  const activateIndex = (targetIndex) => {
+    body.dataset.activeIndex = String(targetIndex);
+    const params = Array.from(body.querySelectorAll(".param"));
+    params.forEach(param => {
+      if (targetParamIds && !targetParamIds.includes(param.id)) return;
+      const inputs = Array.from(param.querySelectorAll(".param_input"));
+      if (inputs.length <= 1) return;
+      inputs.forEach((input, idx) => {
+        // Chip-list fields (see MULTI_ENTITY_CHIP_FIELDS) wrap their real
+        // (hidden) .param_input together with the visible chips/add-row
+        // in one .entity-chip-field container - toggle THAT, same as the
+        // existing .switch (checkbox) special case just below.
+        const wrapper = input.parentElement && input.parentElement.classList.contains("switch")
+          ? input.parentElement
+          : input.closest(".entity-chip-field") || input;
+        if (wrapper) {
+          wrapper.style.display = idx === targetIndex ? "" : "none";
+        }
+      });
+    });
+
+    Array.from(tabsBar.querySelectorAll(".subtab-btn")).forEach(btn => {
+      btn.classList.toggle("active", Number.parseInt(btn.dataset.index) === targetIndex);
+    });
+
+    if (onActivate) onActivate(targetIndex);
+  };
+
+  for (let i = 0; i < count; i++) {
+    if (skip.has(i)) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "subtab-btn";
+    btn.dataset.index = i;
+    btn.textContent = getNameAtIndex(i);
+    btn.addEventListener("click", () => activateIndex(i));
+    tabsBar.appendChild(btn);
+  }
+
+  body.insertBefore(tabsBar, body.firstChild);
+  if (namesElement) {
+    Array.from(namesElement.querySelectorAll(".param_input")).forEach((input) => {
+      input.addEventListener("input", updateTabLabels);
+    });
+  }
+  updateTabLabels();
+  // Activate the first non-skipped index rather than always 0 - auto-
+  // appended entries are always appended at the end in practice, so this
+  // is normally just 0, but this stays correct even if that ever changes.
+  let initialIndex = 0;
+  for (let i = 0; i < count; i++) {
+    if (!skip.has(i)) {
+      initialIndex = i;
+      break;
+    }
+  }
+  activateIndex(initialIndex);
+}
+
 function loadConfigurationListView(param_definitions, config, list_template) {
   if (list_template == null || config == null || param_definitions == null) {
     return 1;
@@ -294,7 +464,23 @@ function loadConfigurationListView(param_definitions, config, list_template) {
   //#610: number_of_batteries added to auto-sync the 15 per-battery array params
   //(mirrors number_of_deferrable_loads), see the "number_of_batteries" case in headerElement
   //(number_of_inverters is not a header input: its lists follow it through setupInverterSync)
-  let header_input_list = ["set_use_battery", "set_use_pv", "number_of_deferrable_loads", "number_of_batteries"];
+  let header_input_list = [
+    "set_use_battery",
+    "set_use_pv",
+    "number_of_deferrable_loads",
+    "number_of_batteries",
+    "number_of_boilers",
+    "number_of_ev_chargers",
+    // heatpump_number_of_rooms/heatpump_number_of_units are also rendered as
+    // dedicated section-header count inputs (configuration_list.html) - without
+    // being listed here they'd additionally render as a second, duplicate
+    // ".param" row inside the section body (same bug the set_use_battery case
+    // above calls out for number_of_batteries). Live add/remove-on-count-change
+    // (like the "number_of_boilers" case above) isn't wired for these two yet -
+    // a count change takes effect on the next Save + page reload.
+    "heatpump_number_of_rooms",
+    "heatpump_number_of_units",
+  ];
 
   //get the main container and append list template html
   document.getElementById("configuration-container").replaceChildren(list_template.content.cloneNode(true));
@@ -344,6 +530,34 @@ function loadConfigurationListView(param_definitions, config, list_template) {
   setupDynamicVisibility();
   initConfigTabs();
   setupThermalLoadsBuilder(config);
+
+  // Indexed sub-tabs within a section (Load 1/Load 2/..., Room 1/Room 2/...)
+  // - the auto-appended heat-pump room/unit entries are excluded from the
+  // Deferrable Loads tab (see getAutoAppendedLoadIndices) since they're
+  // managed on their own Rooms/Heat Pump Units tabs instead.
+  setupIndexedSectionTabs(
+    "Deferrable Loads",
+    "number_of_deferrable_loads",
+    "Load",
+    "load_names",
+    null,
+    null,
+    getAutoAppendedLoadIndices(config)
+  );
+  setupIndexedSectionTabs("Rooms", "heatpump_number_of_rooms", "Room", "heatpump_room_names");
+  setupIndexedSectionTabs(
+    "Heat Pump Units",
+    "heatpump_number_of_units",
+    "Unit",
+    "heatpump_unit_name"
+  );
+  setupIndexedSectionTabs(
+    "EV Charging",
+    "number_of_ev_chargers",
+    "Charger",
+    "ev_charger_names"
+  );
+
   applyConfigFilters();
   updateConfigSystemOverviewBadges(config);
   const cfgContainer = document.getElementById("configuration-container");
@@ -664,6 +878,9 @@ function buildParamElement(
         parameter_definition_object["default_value"] === "true";
       break;
     //selects (pick)
+    case "array.select":
+      placeholder = parameter_definition_object["default_value"];
+      break;
     case "select":
       //format selects later
       break;
@@ -718,7 +935,7 @@ function buildParamElement(
   //check if param value is not an object, if so assume its a single value.
   if (typeof value !== "object") {
     //if select, generate and return select elements instead of input
-    if (parameter_definition_object["input"] == "select") {
+    if (parameter_definition_object["input"] == "select" || parameter_definition_object["input"] == "array.select") {
       let inputs = `<select class="param_input">`;
       for (const options of parameter_definition_object["select_options"]) {
         let selected = ""
@@ -756,6 +973,20 @@ function buildParamElement(
   }
   // else if object, loop though array of values, generate input element per value, and and return
   else {
+    // array.select: one <select> per array entry instead of a plain input.
+    if (parameter_definition_object["input"] == "array.select" && Array.isArray(value)) {
+      let select_inputs = "";
+      for (const param of value) {
+        select_inputs += `<select class="param_input">`;
+        for (const options of parameter_definition_object["select_options"]) {
+          let selected = "";
+          if (options == param) { selected = `selected="selected"`; }
+          select_inputs += `<option ${selected} value="${escapeHtml(options)}">${escapeHtml(options)}</option>`;
+        }
+        select_inputs += `</select>`;
+      }
+      return select_inputs;
+    }
     // null default: render a single empty input so the section keeps rendering
     if (value === null) {
       return `
@@ -1041,6 +1272,81 @@ function headerElement(element, param_definitions, config) {
           for (const param of param_list) {
             //append element, do not pass config to obtain default parameter from definitions file
             plusElements(param.id, param_definitions, "Battery", {});
+          }
+        }
+      }
+      //subtract elements based how many elements its over
+      if (difference < 0) {
+        for (let i = difference; i <= -1; i++) {
+          for (const param of param_list) {
+            minusElements(param.id);
+          }
+        }
+      }
+      break;
+
+    //the per-boiler array params (BOILER_ARRAY_PARAMS) in the "Boiler"
+    //section should add up to number_of_boilers, mirroring number_of_batteries
+    //above. boiler_temp_sensor/boiler_target_temp_sensor/boiler_power_sensor
+    //are scalar flags that must NOT be grown/shrunk by this count.
+    case "number_of_boilers":
+      //get a list of only the boiler array params in section
+      param_list = Array.from(
+        param_container.getElementsByClassName("param")
+      ).filter((p) => BOILER_ARRAY_PARAMS.includes(p.id));
+      if (param_list.length <= 0) {
+        console.log(
+          "There has been an issue counting the amount of params in number_of_boilers"
+        );
+        return 1;
+      }
+      //calculate how much off the first boiler array param's input elements amount to is, comparing to the number_of_boilers value
+      difference =
+        Number.parseInt(element.value) -
+        param_list[0].querySelectorAll("input").length;
+      //add elements based on how many elements are missing
+      if (difference > 0) {
+        for (let i = difference; i >= 1; i--) {
+          for (const param of param_list) {
+            //append element, do not pass config to obtain default parameter from definitions file
+            plusElements(param.id, param_definitions, "Boiler", {});
+          }
+        }
+      }
+      //subtract elements based how many elements its over
+      if (difference < 0) {
+        for (let i = difference; i <= -1; i++) {
+          for (const param of param_list) {
+            minusElements(param.id);
+          }
+        }
+      }
+      break;
+
+    //the per-charger array params (EV_CHARGER_ARRAY_PARAMS) in the "EV
+    //Charging" section should add up to number_of_ev_chargers, mirroring
+    //number_of_boilers above.
+    case "number_of_ev_chargers":
+      //get a list of only the EV charger array params in section
+      param_list = Array.from(
+        param_container.getElementsByClassName("param")
+      ).filter((p) => EV_CHARGER_ARRAY_PARAMS.includes(p.id));
+      if (param_list.length <= 0) {
+        console.log(
+          "There has been an issue counting the amount of params in number_of_ev_chargers"
+        );
+        return 1;
+      }
+      //calculate how much off the first EV charger array param's input elements amount to is, comparing to the number_of_ev_chargers value
+      difference =
+        Number.parseInt(element.value) -
+        param_list[0].querySelectorAll("input").length;
+      //add elements based on how many elements are missing
+      if (difference > 0) {
+        for (let i = difference; i >= 1; i--) {
+          for (const param of param_list) {
+            //append element, do not pass config to obtain default parameter from definitions file
+            plusElements(param.id, param_definitions, "EV Charging", {});
           }
         }
       }
@@ -1754,6 +2060,74 @@ const BASIC_PARAM_IDS = new Set([
 
 let activeConfigTab = "all";
 
+// A "grouping" config-tab reveals a second-tier subtabs bar (data-group
+// matching the key below) instead of a single section-card. "Heat Pump"
+// shows both the global Heat Pump settings card and the per-unit Heat Pump
+// Units card together, matching the merged layout chosen when Thermal
+// grouping was introduced; "Deferrable Loads"/"EV Charging" and "Solar
+// System (PV)"/"Inverters"/"Battery" are each one card per subtab.
+const CONFIG_TAB_GROUPS = {
+  Thermal: {
+    defaultSubtab: "Heat Pump",
+    subtabs: {
+      "Heat Pump": ["Heat Pump", "Heat Pump Units"],
+      Boiler: ["Boiler"],
+      Rooms: ["Rooms"],
+    },
+  },
+  Loads: {
+    defaultSubtab: "Deferrable Loads",
+    subtabs: {
+      "Deferrable Loads": ["Deferrable Loads"],
+      "EV Charging": ["EV Charging"],
+    },
+  },
+  Power: {
+    defaultSubtab: "Solar System (PV)",
+    subtabs: {
+      "Solar System (PV)": ["Solar System (PV)"],
+      Inverters: ["Inverters"],
+      Battery: ["Battery"],
+    },
+  },
+};
+
+function groupCardIds(groupId) {
+  const group = CONFIG_TAB_GROUPS[groupId];
+  return group ? Object.values(group.subtabs).flat() : [];
+}
+
+function activateGroupSubtab(groupId, targetId) {
+  const group = CONFIG_TAB_GROUPS[groupId];
+  if (!group) return;
+  groupCardIds(groupId).forEach((id) => {
+    const card = document.getElementById(id);
+    if (card) card.style.display = "none";
+  });
+  (group.subtabs[targetId] || []).forEach((id) => {
+    const card = document.getElementById(id);
+    if (card) card.style.display = "";
+  });
+  const bar = document.querySelector(`.subtabs-bar[data-group="${groupId}"]`);
+  if (bar) {
+    Array.from(bar.querySelectorAll(".subtab-btn")).forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset?.groupTarget === targetId);
+    });
+  }
+}
+
+function initConfigTabGroups() {
+  Object.keys(CONFIG_TAB_GROUPS).forEach((groupId) => {
+    const bar = document.querySelector(`.subtabs-bar[data-group="${groupId}"]`);
+    if (!bar) return;
+    Array.from(bar.querySelectorAll(".subtab-btn")).forEach((btn) => {
+      btn.addEventListener("click", () =>
+        activateGroupSubtab(groupId, btn.dataset?.groupTarget || CONFIG_TAB_GROUPS[groupId].defaultSubtab)
+      );
+    });
+  });
+}
+
 function initConfigTabs() {
   if (typeof document.querySelectorAll !== "function") {
     return;
@@ -1769,9 +2143,23 @@ function initConfigTabs() {
     buttons.forEach((btn) => {
       btn.classList.toggle("active", btn.dataset?.configTab === tabId);
     });
-    cards.forEach((card) => {
-      card.style.display = tabId === "all" || card.id === tabId ? "" : "none";
+    Object.keys(CONFIG_TAB_GROUPS).forEach((groupId) => {
+      const bar = document.querySelector(`.subtabs-bar[data-group="${groupId}"]`);
+      if (bar) bar.style.display = "none";
     });
+    const group = CONFIG_TAB_GROUPS[tabId];
+    if (group) {
+      cards.forEach((card) => {
+        card.style.display = "none";
+      });
+      const bar = document.querySelector(`.subtabs-bar[data-group="${tabId}"]`);
+      if (bar) bar.style.display = "flex";
+      activateGroupSubtab(tabId, group.defaultSubtab);
+    } else {
+      cards.forEach((card) => {
+        card.style.display = tabId === "all" || card.id === tabId ? "" : "none";
+      });
+    }
   }
 
   buttons.forEach((btn) => {
@@ -1781,6 +2169,7 @@ function initConfigTabs() {
     });
   });
 
+  initConfigTabGroups();
   selectTab(activeConfigTab);
 }
 
@@ -2001,11 +2390,18 @@ function applyConfigFilters() {
 
   const cards = Array.from(document.querySelectorAll(".section-card"));
   cards.forEach((card) => {
-    if (activeConfigTab !== "all" && card.id !== activeConfigTab && !query) {
+    // Within a grouping tab (Thermal/Loads/Power), which of its cards is
+    // shown is owned by activateGroupSubtab, not by this generic
+    // one-card-per-tab logic.
+    const inGroupScope = groupCardIds(activeConfigTab).includes(card.id);
+    if (activeConfigTab !== "all" && card.id !== activeConfigTab && !inGroupScope && !query) {
       card.style.display = "none";
       return;
     }
     if (!query) {
+      if (inGroupScope) {
+        return;
+      }
       card.style.display = activeConfigTab === "all" || card.id === activeConfigTab ? "" : "none";
       return;
     }
@@ -2340,6 +2736,12 @@ function renderThermalLoadCards(builderEl, count) {
   const grid = element("div", "thermal-cards-grid");
   for (let idx = 0; idx < count; idx++) {
     const state = thermalLoadStates[idx] || { kind: "standard", extra: {} };
+    // Auto-appended entries (heat-pump rooms, EV chargers, boilers - see
+    // AUTO_LOAD_SOURCE_MARKERS) are managed on their own Rooms/Heat Pump
+    // Units/etc. tabs, not here - showing them as a second, raw
+    // thermal_battery card too would just duplicate and confuse.
+    const autoMarker = state.thermal_battery?._source || state.thermal_config?._source;
+    if (AUTO_LOAD_SOURCE_MARKERS.has(autoMarker)) continue;
     const tc = state.thermal_config || {};
     const tb = state.thermal_battery || {};
     const extraKeys = state.extra ? Object.keys(state.extra) : [];

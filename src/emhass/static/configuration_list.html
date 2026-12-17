@@ -3,12 +3,26 @@
   <button type="button" class="config-tab-btn" data-config-tab="Local">Home Assistant &amp; Data</button>
   <button type="button" class="config-tab-btn" data-config-tab="System">System &amp; Forecast</button>
   <button type="button" class="config-tab-btn" data-config-tab="Tariff">Tariff</button>
-  <button type="button" class="config-tab-btn" data-config-tab="Solar System (PV)">Solar (PV)</button>
-  <button type="button" class="config-tab-btn" data-config-tab="Inverters">Inverters &amp; Grid</button>
-  <button type="button" class="config-tab-btn" data-config-tab="Battery">Battery</button>
-  <button type="button" class="config-tab-btn" data-config-tab="Deferrable Loads">
-    Deferrable &amp; Thermal Loads
-  </button>
+  <button type="button" class="config-tab-btn" data-config-tab="Power">Power</button>
+  <button type="button" class="config-tab-btn" data-config-tab="Loads">Loads</button>
+  <button type="button" class="config-tab-btn" data-config-tab="Thermal">Thermal</button>
+</div>
+
+<div class="subtabs-bar" data-group="Power" style="display: none">
+  <button type="button" class="subtab-btn active" data-group-target="Solar System (PV)">Solar (PV)</button>
+  <button type="button" class="subtab-btn" data-group-target="Inverters">Inverters &amp; Grid</button>
+  <button type="button" class="subtab-btn" data-group-target="Battery">Battery</button>
+</div>
+
+<div class="subtabs-bar" data-group="Loads" style="display: none">
+  <button type="button" class="subtab-btn active" data-group-target="Deferrable Loads">Deferrable Loads</button>
+  <button type="button" class="subtab-btn" data-group-target="EV Charging">EV Charging</button>
+</div>
+
+<div class="subtabs-bar" data-group="Thermal" style="display: none">
+  <button type="button" class="subtab-btn active" data-group-target="Heat Pump">Heat Pump</button>
+  <button type="button" class="subtab-btn" data-group-target="Boiler">Boiler</button>
+  <button type="button" class="subtab-btn" data-group-target="Rooms">Rooms</button>
 </div>
 
 <div id="Local" class="section-card">
@@ -120,4 +134,104 @@
   </div>
   <div class="section-body"></div>
   <div id="thermal-loads-builder" class="thermal-builder-wrapper"></div>
+</div>
+
+<div id="EV Charging" class="section-card">
+  <div class="section-header">
+    <div>
+      <h2>EV Charging</h2>
+      <p class="section-hint">
+        Charge point names, phase setting, and the discrete charge-mode/phase values your own Home Assistant automation reads back.
+      </p>
+    </div>
+    <div class="header-inline-controls">
+      <label class="toggle-pill" for="set_use_ev_charger">
+        <span>Enable EV Charging</span>
+        <input
+          id="set_use_ev_charger"
+          type="checkbox"
+          aria-label="Enable EV charging"
+        />
+      </label>
+      <label class="count-pill" for="number_of_ev_chargers">
+        <span>Charge points</span>
+        <input id="number_of_ev_chargers" type="number" min="1" step="1" value="1" aria-label="Number of EV chargers" />
+      </label>
+    </div>
+  </div>
+  <div class="section-body"></div>
+</div>
+
+<div id="Heat Pump" class="section-card">
+  <div class="section-header">
+    <div>
+      <h2>Heat Pump</h2>
+      <p class="section-hint">
+        Enable a room-list heat pump: dispatch model, model family, and the whole-house dispatch unit.
+      </p>
+    </div>
+    <label class="toggle-pill" for="set_use_heatpump">
+      <span>Enable Heat Pump</span>
+      <input
+        id="set_use_heatpump"
+        type="checkbox"
+        aria-label="Enable heat pump room-list dispatch"
+      />
+    </label>
+  </div>
+  <div class="section-body"></div>
+</div>
+
+<div id="Heat Pump Units" class="section-card">
+  <div class="section-header">
+    <div>
+      <h2>Heat Pump Units</h2>
+      <p class="section-hint">
+        Physical heat pump units serving the configured rooms: control mode, supply-temperature bounds, and heating-curve parameters.
+      </p>
+    </div>
+  </div>
+  <div class="section-body"></div>
+</div>
+
+<div id="Boiler" class="section-card">
+  <div class="section-header">
+    <div>
+      <h2>Boiler</h2>
+      <p class="section-hint">
+        Domestic hot water tank(s): type, volume, target temperature, DHW draw forecast, and anti-legionella cycling.
+      </p>
+    </div>
+    <div class="header-inline-controls">
+      <label class="toggle-pill" for="set_use_boiler">
+        <span>Enable Boiler</span>
+        <input
+          id="set_use_boiler"
+          type="checkbox"
+          aria-label="Enable boiler / DHW tank optimization"
+        />
+      </label>
+      <label class="count-pill" for="number_of_boilers">
+        <span>Boilers</span>
+        <input id="number_of_boilers" type="number" min="1" step="1" value="1" aria-label="Number of boilers" />
+      </label>
+    </div>
+  </div>
+  <div class="section-body"></div>
+</div>
+
+<div id="Rooms" class="section-card">
+  <div class="section-header">
+    <div>
+      <h2>Rooms</h2>
+      <p class="section-hint">
+        Per-room temperature sensors, comfort bounds, nominal power, supply temperature, and thermal-physics parameters.
+      </p>
+    </div>
+    <label class="count-pill" for="heatpump_number_of_rooms">
+      <span>Number of Rooms</span>
+      <input id="heatpump_number_of_rooms" type="number" min="0" step="1" value="0" aria-label="Number of heat pump rooms" />
+    </label>
+  </div>
+  <div class="section-body"></div>
 </div>

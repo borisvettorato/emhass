@@ -125,7 +125,10 @@ def _run_publish(plant_conf: dict, columns: list[str], optim_conf: dict | None =
         "params": _params(),
         "optim_conf": optim,
         "plant_conf": plant,
-        "retrieve_hass_conf": {"time_zone": ZoneInfo("UTC")},
+        "retrieve_hass_conf": {
+            "time_zone": ZoneInfo("UTC"),
+            "optimization_time_step": pd.to_timedelta(30, "min"),
+        },
     }
     log = MagicMock(spec=logging.Logger)
     frame = asyncio.run(
@@ -344,7 +347,10 @@ def test_n1_full_frame_saves_metadata_with_no_attributes():
                 "compute_curtailment": True,
                 "inverter_is_hybrid": True,
             },
-            "retrieve_hass_conf": {"time_zone": ZoneInfo("UTC")},
+            "retrieve_hass_conf": {
+                "time_zone": ZoneInfo("UTC"),
+                "optimization_time_step": pd.to_timedelta(30, "min"),
+            },
         }
         asyncio.run(
             command_line.publish_data(

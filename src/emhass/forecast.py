@@ -341,6 +341,17 @@ class Forecast:
     # Older training history comes from its Historical Forecast API, which archives the same
     # forecast models, so the model is trained on the same kind of data it is later fed.
     OPEN_METEO_MAX_PAST_DAYS = 93
+    # Historical Weather API variable -> the internal column names used by
+    # refit_pv_horizon_model (command_line.py) - same semantic mapping
+    # OPEN_METEO_COVARIATE_VARS already uses for ghi/dni/dhi.
+    OPEN_METEO_HISTORICAL_WEATHER_VARS = {
+        "temperature_2m": "outdoor_temp",
+        "wind_speed_10m": "wind_speed",
+        "wind_direction_10m": "wind_bearing",
+        "shortwave_radiation": "ghi",
+        "direct_normal_irradiance": "dni",
+        "diffuse_radiation": "dhi",
+    }
 
     def __init__(
         self,
@@ -2524,10 +2535,330 @@ class Forecast:
                 f"has {n_plants}: each PV plant needs the number of its inverter"
             )
 
-    def _calculate_pvlib_power(self, df_weather: pd.DataFrame) -> pd.Series:
+    def _load_cec_databases(self) -> tuple[dict, dict]:
+        """Load the CEC module/inverter databases used by PVLib simulations."""
+        cec_modules_path = self.emhass_conf["root_path"] / "data" / "cec_modules.pbz2"
+        cec_inverters_path = self.emhass_conf["root_path"] / "data" / "cec_inverters.pbz2"
+        with bz2.BZ2File(cec_modules_path, "rb") as f:
+            cec_modules = cPickle.load(f)
+        with bz2.BZ2File(cec_inverters_path, "rb") as f:
+            cec_inverters = cPickle.load(f)
+        return cec_modules, cec_inverters
+
+    def _run_pvlib_config(
+        self,
+        df_weather: pd.DataFrame,
+        mod_spec,
+        inv_spec,
+        tilt,
+        azimuth,
+        mod_per_str,
+        str_per_inv,
+        cec_modules: dict,
+        cec_inverters: dict,
+    ) -> pd.Series:
+        """Run a single PVLib simulation for one module/inverter/orientation
+        configuration (unmasked - callers apply _apply_pv_horizon_mask
+        themselves, since the mask to use may be system-wide or per-panel
+        depending on the caller)."""
+        location = Location(latitude=self.lat, longitude=self.lon)
+        temp_params = TEMPERATURE_MODEL_PARAMETERS["sapm"]["close_mount_glass_glass"]
+        module = self._get_model(mod_spec, cec_modules, "module")
+        inverter = self._get_model(inv_spec, cec_inverters, "inverter")
+        system = PVSystem(
+            surface_tilt=tilt,
+            surface_azimuth=azimuth,
+            module_parameters=module,
+            inverter_parameters=inverter,
+            temperature_model_parameters=temp_params,
+            modules_per_string=mod_per_str,
+            strings_per_inverter=str_per_inv,
+        )
+        mc = ModelChain(system, location, aoi_model="physical")
+        mc.run_model(df_weather)
+        return mc.results.ac
+
+    def _calculate_pvlib_power_for_index(
+        self,
+        df_weather: pd.DataFrame,
+        index: int,
+        apply_horizon_mask: bool = True,
+        cec_databases: tuple[dict, dict] | None = None,
+    ) -> pd.Series:
+        """Run a single PVLib simulation for just one entry (index) of the
+        plant_conf orientation lists - e.g. one physical panel, when
+        sensor_power_photovoltaics_per_panel is index-matched one-to-one
+        with pv_module_model/surface_tilt/etc (see refit_pv_horizon_model's
+        per-panel diagnostics). cec_databases lets a caller looping over
+        many indices (e.g. one call per panel) load the CEC files once
+        instead of once per call.
+        """
+        if apply_horizon_mask:
+            df_weather = self._apply_pv_horizon_mask(df_weather)
+        cec_modules, cec_inverters = cec_databases or self._load_cec_databases()
+        return self._run_pvlib_config(
+            df_weather,
+            self.plant_conf["pv_module_model"][index],
+            self.plant_conf["pv_inverter_model"][index],
+            self.plant_conf["surface_tilt"][index],
+            self.plant_conf["surface_azimuth"][index],
+            self.plant_conf["modules_per_string"][index],
+            self.plant_conf["strings_per_inverter"][index],
+            cec_modules,
+            cec_inverters,
+        )
+
+    def _run_pvlib_group(
+        self,
+        df_weather: pd.DataFrame,
+        member_indices: list[int],
+        cec_modules: dict,
+        cec_inverters: dict,
+    ) -> pd.Series:
+        """Run a single PVLib ModelChain for a group of plant_conf list
+        entries that share one physical inverter (see pv_inverter_group) -
+        e.g. a central inverter with multiple independently-tracked MPPT
+        strings, or DC-optimizer strings landing on separate MPPT inputs.
+        Each member becomes its own pvlib Array (independently tracked DC
+        side, own module/orientation/string sizing) inside one shared
+        PVSystem/inverter, so the inverter's AC clipping ceiling is applied
+        exactly once to the combined DC output - not once per member, which
+        would overstate the group's real combined capacity.
+        """
+        location = Location(latitude=self.lat, longitude=self.lon)
+        temp_params = TEMPERATURE_MODEL_PARAMETERS["sapm"]["close_mount_glass_glass"]
+        arrays = [
+            Array(
+                mount=FixedMount(
+                    surface_tilt=self.plant_conf["surface_tilt"][i],
+                    surface_azimuth=self.plant_conf["surface_azimuth"][i],
+                ),
+                module_parameters=self._get_model(
+                    self.plant_conf["pv_module_model"][i], cec_modules, "module"
+                ),
+                temperature_model_parameters=temp_params,
+                modules_per_string=self.plant_conf["modules_per_string"][i],
+                strings=self.plant_conf["strings_per_inverter"][i],
+            )
+            for i in member_indices
+        ]
+        # All members of a group share one physical inverter - one CEC model
+        # can't represent two different real inverters, so a mismatch here
+        # is almost certainly a config mistake. Warn and use the first
+        # member's inverter rather than crashing.
+        inverter_specs = {self.plant_conf["pv_inverter_model"][i] for i in member_indices}
+        if len(inverter_specs) > 1:
+            self.logger.warning(
+                "pv_inverter_group members %s specify different pv_inverter_model values "
+                "(%s) - using the first member's inverter for the whole group.",
+                member_indices,
+                sorted(inverter_specs),
+            )
+        inverter = self._get_model(
+            self.plant_conf["pv_inverter_model"][member_indices[0]], cec_inverters, "inverter"
+        )
+        system = PVSystem(arrays=arrays, inverter_parameters=inverter)
+        mc = ModelChain(system, location, aoi_model="physical")
+        mc.run_model(df_weather)
+        return mc.results.ac
+
+    async def get_historical_weather_from_open_meteo(
+        self, days_list: pd.date_range, columns: list[str]
+    ) -> pd.DataFrame:
+        """Fetch historical outdoor-weather columns from Open-Meteo's Historical
+        Weather API (archive-api.open-meteo.com) for days_list's span.
+
+        Used by refit_pv_horizon_model (command_line.py) to drive the
+        unobstructed clear-sky PVLib simulation it compares real PV
+        production against. Unlike get_cached_open_meteo_forecast_json
+        (future-looking, called on every optimization run), this is only
+        ever called from a weekly-ish refit, so deliberately has no cache
+        file - the extra machinery would be pure overhead at that call
+        volume, and Open-Meteo's free-tier limits (10k/day, 5k/hour) are
+        not a concern at this cadence.
+
+        Returned at Open-Meteo's native hourly resolution (deduplicated,
+        sorted) rather than resampled here - the caller reindexes onto its
+        own target index.
+
+        :param days_list: The days to fetch (utils.get_days_list's own output -
+            a daily pd.date_range). Only the first/last day's calendar date is
+            used (Open-Meteo's start_date/end_date are whole-day bounds).
+        :type days_list: pd.date_range
+        :param columns: The internal column names to fetch - a subset of
+            OPEN_METEO_HISTORICAL_WEATHER_VARS's values.
+        :type columns: list[str]
+        :return: A DataFrame indexed by tz-aware timestamp (self.time_zone)
+            with exactly the requested columns, at hourly resolution.
+        :rtype: pd.DataFrame
+        """
+        om_vars = [
+            k for k, v in self.OPEN_METEO_HISTORICAL_WEATHER_VARS.items() if v in columns
+        ]
+        headers = {"User-Agent": "EMHASS", "Accept": header_accept}
+        url = (
+            "https://archive-api.open-meteo.com/v1/archive?"
+            + "latitude="
+            + str(round(self.lat, 2))
+            + "&longitude="
+            + str(round(self.lon, 2))
+            + "&start_date="
+            + days_list[0].strftime("%Y-%m-%d")
+            + "&end_date="
+            + days_list[-1].strftime("%Y-%m-%d")
+            + "&hourly="
+            + ",".join(om_vars)
+            + "&timeformat=unixtime"
+        )
+        timeout = aiohttp.ClientTimeout(total=open_meteo_request_timeout)
+        data = None
+        last_exc = None
+        for attempt in range(1, open_meteo_max_attempts + 1):
+            try:
+                self.logger.debug("Fetching historical weather from Open-Meteo: %s", url)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url, headers=headers) as response:
+                        response.raise_for_status()
+                        data = await response.json()
+                break
+            except (TimeoutError, aiohttp.ClientError) as exc:
+                last_exc = exc
+                self.logger.error(
+                    "Failed to fetch historical weather from Open-Meteo (attempt %s/%s)",
+                    attempt,
+                    open_meteo_max_attempts,
+                    exc_info=True,
+                )
+                if attempt < open_meteo_max_attempts:
+                    backoff = open_meteo_backoff_seconds[
+                        min(attempt - 1, len(open_meteo_backoff_seconds) - 1)
+                    ]
+                    await asyncio.sleep(backoff)
+        if data is None:
+            raise ValueError("Open-Meteo historical weather fetch failed") from last_exc
+        hourly = data.get("hourly")
+        if not hourly or "time" not in hourly:
+            raise ValueError("Open-Meteo returned no hourly historical weather data")
+        weather = pd.DataFrame.from_dict(hourly)
+        weather["time"] = pd.to_datetime(weather["time"], unit="s", utc=True).dt.tz_convert(
+            self.time_zone
+        )
+        weather = weather.set_index("time").rename(columns=self.OPEN_METEO_HISTORICAL_WEATHER_VARS)
+        weather = weather[~weather.index.duplicated(keep="first")].sort_index()
+        return weather[[c for c in columns if c in weather.columns]]
+
+    def _apply_pv_horizon_mask(self, df_weather: pd.DataFrame) -> pd.DataFrame:
+        """Apply the learned horizon/shading profile to weather, in three
+        independent layers (see pv_shading_kalman.py / refit_pv_horizon_model
+        in command_line.py for how each is fitted):
+
+        1. Diffuse-light (sky-dome) attenuation - DHI is scaled by a
+           constant-per-season factor on EVERY row, not just rows below
+           the sun's own current horizon: the sky dome (and however much
+           of it a real obstruction blocks) is there all the time,
+           independent of where the sun currently is. That factor is
+           preferably an EMPIRICAL one, measured by regression against
+           real production (estimate_empirical_diffuse_transmission_factor,
+           see its own docstring) - falling back, per season, to the
+           purely theoretical compute_diffuse_transmission_factor when
+           there isn't yet enough evidence for that season.
+        2. The hard-object ("solid obstruction") horizon - DNI is scaled
+           by the learned transmittance for timesteps whose solar position
+           falls at/below this season-specific elevation threshold
+           (interpolate_horizon_profile) - a real geometric edge (a
+           chimney, a roofline), not wherever partial shading merely
+           starts (see classify_hard_object_instants).
+        3. A separate, additional partial-transmittance filter
+           (interpolate_partial_transmittance) - further scales DNI above
+           the hard-object horizon where genuinely partial evidence
+           exists (a tree canopy letting a varying fraction of light
+           through depending on exactly where in its canopy the sun
+           sits), gated against the sun's own real yearly elevation
+           envelope so it never applies past a physically impossible
+           (azimuth, elevation) combination.
+
+        GHI is left untouched throughout - matching the pre-existing
+        precedent that DNI masking never kept GHI internally consistent
+        with DNI/DHI either, not a new gap introduced here.
+
+        A no-op when plant_conf["pv_horizon_profile"] is missing/empty -
+        the default, and the case before a first refit has ever run.
+        Layers 1 and 3 additionally no-op (independently) if their own
+        persisted data is missing, e.g. a profile persisted before this
+        feature existed, or a system with only a hard object and no
+        measured partial shading yet.
+
+        The learned horizon is a continuous function of solar azimuth
+        (interpolate_horizon_profile), not a lookup into fixed bins - two
+        nearby azimuths get two close, but generally different, elevation/
+        transmittance values rather than sharing one value up to a
+        boundary and jumping at it.
+        """
+        horizon_profile = self.plant_conf.get("pv_horizon_profile")
+        if not horizon_profile or "dni" not in df_weather.columns:
+            return df_weather
+        from emhass.pv_shading_kalman import (
+            compute_diffuse_transmission_factor,
+            interpolate_horizon_profile,
+            interpolate_partial_transmittance,
+            season_labels_for_index,
+        )
+
+        df_weather = df_weather.copy()
+        angles = Forecast.compute_solar_angles(df_weather, self.lat, self.lon)
+        seasons = season_labels_for_index(df_weather.index)
+
+        if "dhi" in df_weather.columns:
+            empirical_diffuse_factors = self.plant_conf.get("pv_horizon_diffuse_transmission_factor") or {}
+            diffuse_factor_by_season = {
+                s: empirical_diffuse_factors.get(s, compute_diffuse_transmission_factor(horizon_profile, s))
+                for s in seasons.unique()
+            }
+            df_weather["dhi"] = df_weather["dhi"] * seasons.map(diffuse_factor_by_season)
+
+        horizon_elevation, transmittance = interpolate_horizon_profile(
+            horizon_profile, angles["solar_azimuth"], seasons
+        )
+        below_horizon = angles["solar_elevation"] <= horizon_elevation
+        df_weather.loc[below_horizon, "dni"] = (
+            df_weather.loc[below_horizon, "dni"] * transmittance.loc[below_horizon]
+        )
+
+        partial_surface = self.plant_conf.get("pv_horizon_partial_transmittance")
+        if partial_surface:
+            envelope = self.plant_conf.get("pv_horizon_sun_path_envelope") or {}
+            sun_min_curve = {float(k): v for k, v in envelope.get("min", {}).items()}
+            sun_max_curve = {float(k): v for k, v in envelope.get("max", {}).items()}
+            above_horizon = ~below_horizon
+            partial_transmittance = interpolate_partial_transmittance(
+                partial_surface,
+                angles["solar_azimuth"].loc[above_horizon],
+                angles["solar_elevation"].loc[above_horizon],
+                seasons.loc[above_horizon],
+                sun_min_curve,
+                sun_max_curve,
+            )
+            df_weather.loc[above_horizon, "dni"] = (
+                df_weather.loc[above_horizon, "dni"] * partial_transmittance
+            )
+        return df_weather
+
+    def _calculate_pvlib_power(
+        self, df_weather: pd.DataFrame, apply_horizon_mask: bool = True
+    ) -> pd.Series:
         """
         Helper to simulate PV power generation using PVLib when no direct forecast is available.
+
+        :param apply_horizon_mask: Apply the learned horizon profile (see
+            _apply_pv_horizon_mask), if any. refit_pv_horizon_model
+            (command_line.py) passes False here - it needs the genuinely
+            unobstructed clear-sky simulation to compare against actual
+            production, and must never mask against a profile it may
+            itself be in the middle of updating.
+        :type apply_horizon_mask: bool, optional
         """
+        if apply_horizon_mask:
+            df_weather = self._apply_pv_horizon_mask(df_weather)
         self._check_pv_plant_lists(self._PV_PLANT_LIST_KEYS_PVLIB)
         # Setting the main parameters of the PV plant
         location = Location(latitude=self.lat, longitude=self.lon)

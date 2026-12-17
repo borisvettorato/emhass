@@ -353,6 +353,46 @@ code {
   display: none;
 }
 
+/* Indexed sub-tabs within a section (Load 1/Load 2/..., Room 1/Room 2/...) -
+   second tier below the top-level .config-tab-btn bar, same pill shape at a
+   smaller scale. */
+.subtabs-bar {
+  /* .section-body is a CSS grid of param cards - without this the bar would
+     land inside a single ~310px grid cell instead of spanning the row. */
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding: 0.5rem 0;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.subtab-btn {
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.3rem 0.7rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.subtab-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.subtab-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
 .tab-count {
   display: inline-flex;
   align-items: center;

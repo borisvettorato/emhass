@@ -4332,9 +4332,9 @@ def test_the_default_solver_heats_the_house_with_its_own_load_alone(monkeypatch)
     seen = []
     build = Optimization._add_deferrable_load_constraints
 
-    def spy(self, *a):
+    def spy(self, *a, **k):
         seen.append(np.asarray(a[-1], dtype=float))
-        return build(self, *a)
+        return build(self, *a, **k)
 
     monkeypatch.setattr(Optimization, "_add_deferrable_load_constraints", spy)
     gains = []

@@ -54,12 +54,19 @@ from emhass.command_line import (
     perfect_forecast_optim,
     publish_data,
     pv_bias_calibration,
+    refit_arx_model,
+    refit_pv_horizon_model,
+    refit_rc_model,
     regressor_model_fit,
     regressor_model_predict,
     set_input_data_dict,
+    tune_arx_model,
+    tune_rc_model,
     weather_forecast_cache,
 )
 from emhass.connection_manager import close_global_connection, get_websocket_client, is_connected
+from emhass.persistence import load_json_blob, save_json_blob
+from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import (
     DRY_RUN_ACTIONS,
     DRY_RUN_FLAGS,
@@ -87,6 +94,7 @@ from emhass.utils import (
     get_injection_dict_forecast_model_fit,
     get_injection_dict_forecast_model_tune,
     get_injection_dict_thermal_calibration,
+    get_room_temp_test_plot_html,
     inverter_config_faults,
     inverter_power_curve_faults,
     param_to_config,
@@ -391,6 +399,11 @@ WEB_ACTIONS = frozenset(
         "forecast-calibration",
         "regressor-model-fit",
         "regressor-model-predict",
+        "pv-horizon-refit",
+        "arx-model-refit",
+        "arx-model-tune",
+        "rc-model-refit",
+        "rc-model-tune",
     }
 )
 
@@ -1094,6 +1107,12 @@ async def index():
         )
         injection_dict = {}
 
+    try:
+        params = await state_files.read_params(emhass_conf) or {}
+    except (state_files.StateFileUnreadable, OSError):
+        params = {}
+    use_heatpump = bool(params.get("optim_conf", {}).get("set_use_heatpump", False))
+
     template = templates.get_template("index.html")
     return await make_response(
         template.render(
@@ -1101,6 +1120,7 @@ async def index():
             api_token_link=api_auth.token_page_available(),
             emhass_version=last_run.emhass_version(),
             current_year=datetime.now().year,
+            use_heatpump=use_heatpump,
         )
     )
 
@@ -1146,6 +1166,169 @@ async def configuration():
             current_year=datetime.now().year,
         )
     )
+
+
+@app.route("/thermal-comfort", methods=["GET"])
+async def thermal_comfort():
+    """Serve the standalone thermal comfort UI as a static page."""
+    app.logger.info("serving thermal_comfort.html...")
+    return await app.send_static_file("thermal_comfort.html")
+
+
+_VALID_SCHEDULE_DAYS = {
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+}
+
+
+def _validate_room_schedule_payload(payload: object) -> str | None:
+    """Validate a thermal_comfort.html schedule payload shape.
+
+    Returns an error message string if invalid, or None if valid.
+    """
+    if not isinstance(payload, dict):
+        return "payload must be a JSON object"
+    week_schedule = payload.get("weekSchedule", {})
+    if not isinstance(week_schedule, dict):
+        return "weekSchedule must be an object"
+    for day, rooms in week_schedule.items():
+        if day not in _VALID_SCHEDULE_DAYS:
+            return f"unknown day '{day}'"
+        if not isinstance(rooms, dict):
+            return f"weekSchedule['{day}'] must be an object"
+        for room_name, slots in rooms.items():
+            if not isinstance(slots, list):
+                return f"weekSchedule['{day}']['{room_name}'] must be an array"
+            for entry in slots:
+                if not isinstance(entry, dict):
+                    return f"weekSchedule['{day}']['{room_name}'] entries must be objects"
+                temp_min = entry.get("temp_min")
+                temp_max = entry.get("temp_max")
+                if not isinstance(temp_min, int | float) or not isinstance(temp_max, int | float):
+                    return (
+                        f"weekSchedule['{day}']['{room_name}'] entries need "
+                        "numeric temp_min/temp_max"
+                    )
+                if temp_min > temp_max:
+                    return f"weekSchedule['{day}']['{room_name}'] has temp_min > temp_max"
+    presets = payload.get("presets", {})
+    if not isinstance(presets, dict):
+        return "presets must be an object"
+    return None
+
+
+@app.route("/room-schedule", methods=["GET"])
+async def get_room_schedule():
+    """Return the persisted per-room weekly comfort schedule, if any."""
+    blob = await load_json_blob(
+        emhass_conf,
+        "room_thermal_schedule.json",
+        app.logger,
+        default={"weekSchedule": {}, "presets": {}},
+    )
+    return await make_response(blob, 200)
+
+
+@app.route("/room-schedule", methods=["POST"])
+async def save_room_schedule():
+    """Persist the per-room weekly comfort schedule from thermal_comfort.html."""
+    try:
+        payload = await request.get_json(force=True)
+    except Exception:
+        return await make_response({"error": "invalid JSON body"}, 400)
+    error = _validate_room_schedule_payload(payload)
+    if error:
+        return await make_response({"error": error}, 400)
+    ok = await save_json_blob(
+        emhass_conf,
+        "room_thermal_schedule.json",
+        {"weekSchedule": payload.get("weekSchedule", {}), "presets": payload.get("presets", {})},
+        app.logger,
+    )
+    if not ok:
+        return await make_response({"error": "failed to save schedule"}, 500)
+    return await make_response({"status": "saved"}, 201)
+
+
+@app.route("/get-room-temperature-forecast", methods=["GET"])
+async def get_room_temperature_forecast():
+    """
+    Fetch each room's measured temperature history (back to yesterday) and
+    live predicted-temperature forecast, straight from Home Assistant, for
+    the Thermal Comfort page's Temperature Profile chart - one continuous,
+    source-agnostic list of {date, value} points per room.
+
+    History comes from the room's own heatpump_room_temp_sensors entity.
+    Forecast comes from sensor.temp_predicted{k}, published with the full
+    remaining forecast horizon as its 'predicted_temperatures' attribute on
+    every optimization run; k is each room's own load index, from
+    passed_data.room_load_indices (built by utils._append_room_thermal_loads).
+    """
+    app.logger.debug("Fetching room temperature history and forecasts")
+    config = await build_config(emhass_conf, app.logger, emhass_conf["defaults_path"])
+    if type(config) is bool and not config:
+        return await make_response(["failed to retrieve default config file"], 500)
+    params = await build_params(emhass_conf, params_secrets, config, app.logger)
+    if type(params) is bool and not params:
+        return await make_response(["unable to build params"], 500)
+    retrieve_hass_conf = params.get("retrieve_hass_conf", {})
+    rh = RetrieveHass(
+        retrieve_hass_conf.get("hass_url", ""),
+        retrieve_hass_conf.get("long_lived_token", ""),
+        retrieve_hass_conf.get("optimization_time_step", 30),
+        retrieve_hass_conf.get("time_zone", ""),
+        params,
+        emhass_conf,
+        app.logger,
+    )
+    room_names = retrieve_hass_conf.get("heatpump_room_names", [])
+    room_temp_sensors = retrieve_hass_conf.get("heatpump_room_temp_sensors", [])
+    room_load_indices = params.get("passed_data", {}).get("room_load_indices", {})
+
+    result: dict[str, list] = {}
+
+    # History: one batched get_data() call for every room's sensor at once.
+    sensor_by_room = {
+        name: room_temp_sensors[i]
+        for i, name in enumerate(room_names)
+        if i < len(room_temp_sensors) and room_temp_sensors[i]
+    }
+    if sensor_by_room:
+        days_list = utils.get_days_list(2)
+        if await rh.get_data(days_list, list(sensor_by_room.values())):
+            for room_name, entity_id in sensor_by_room.items():
+                if entity_id not in rh.df_final.columns:
+                    continue
+                series = rh.df_final[entity_id].dropna()
+                result[room_name] = [
+                    {"date": ts.isoformat(), "value": float(v)} for ts, v in series.items()
+                ]
+
+    # Forecast: appended after each room's history.
+    for room_name, k in room_load_indices.items():
+        entity_id = f"sensor.temp_predicted{k}"
+        payload = await rh.get_entity_state_and_attributes(entity_id)
+        if not payload:
+            continue
+        raw = (payload.get("attributes") or {}).get("predicted_temperatures")
+        if not raw:
+            continue
+        value_key = entity_id.split("sensor.")[1]
+        points = []
+        for entry in raw:
+            try:
+                points.append({"date": entry["date"], "value": float(entry[value_key])})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if points:
+            result.setdefault(room_name, []).extend(points)
+
+    return await make_response(result, 200)
 
 
 @app.route("/template", methods=["GET"])
@@ -2219,6 +2402,171 @@ async def _handle_ml_actions(action_name, input_data_dict, emhass_conf, logger):
         injection_dict = get_injection_dict_forecast_calibration(result)
         await _save_injection_dict(injection_dict, emhass_conf["data_path"])
         return "EMHASS >> Action forecast-calibration executed... \n", 200
+
+    # arx-model-refit
+    if action_name == "arx-model-refit":
+        action_str = " >> Performing an ARX model refit..."
+        logger.info(action_str)
+        result = await refit_arx_model(input_data_dict, logger)
+        if result is None:
+            return await grab_log(action_str), 400
+
+        # room_temp_test_plot_df holds one DataFrame per room (rendered as
+        # its own chart below), not a scalar/short value worth a table row.
+        table1 = (
+            "<table class='mystyle'><tbody>"
+            + "".join(
+                f"<tr><td>{key}</td><td>{value}</td></tr>"
+                for key, value in result.items()
+                if key != "room_temp_test_plot_df"
+            )
+            + "</tbody></table>"
+        )
+        injection_dict = {
+            "title": "<h2>ARX model refit</h2>",
+            "subsubtitle0": f"<h4>Deployed: {result['deployed']}</h4>",
+            "table1": table1,
+        }
+        for i, (room_name, df_plot) in enumerate(
+            result.get("room_temp_test_plot_df", {}).items()
+        ):
+            injection_dict[f"subsubtitle{i + 1}"] = (
+                f"<h4>{room_name}: honest held-out test - actual vs predicted room temperature</h4>"
+            )
+            injection_dict[f"figure_{i}"] = get_room_temp_test_plot_html(df_plot, room_name)
+        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        return "EMHASS >> Action arx-model-refit executed... \n", 200
+
+    # arx-model-tune
+    if action_name == "arx-model-tune":
+        action_str = " >> Performing an ARX model tune..."
+        logger.info(action_str)
+        result = await tune_arx_model(input_data_dict, logger)
+        if result is None:
+            return await grab_log(action_str), 400
+
+        table1 = (
+            "<table class='mystyle'><tbody>"
+            + "".join(
+                f"<tr><td>{key}</td><td>{value}</td></tr>"
+                for key, value in result.items()
+                if key != "room_temp_test_plot_df"
+            )
+            + "</tbody></table>"
+        )
+        injection_dict = {
+            "title": "<h2>ARX model tune</h2>",
+            "subsubtitle0": f"<h4>Deployed: {result['deployed']}</h4>",
+            "table1": table1,
+        }
+        for i, (room_name, df_plot) in enumerate(
+            result.get("room_temp_test_plot_df", {}).items()
+        ):
+            injection_dict[f"subsubtitle{i + 1}"] = (
+                f"<h4>{room_name}: honest held-out test - actual vs predicted room temperature</h4>"
+            )
+            injection_dict[f"figure_{i}"] = get_room_temp_test_plot_html(df_plot, room_name)
+        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        return "EMHASS >> Action arx-model-tune executed... \n", 200
+
+    # rc-model-refit
+    if action_name == "rc-model-refit":
+        action_str = " >> Performing an RC physics model refit..."
+        logger.info(action_str)
+        result = await refit_rc_model(input_data_dict, logger)
+        if result is None:
+            return await grab_log(action_str), 400
+
+        table1 = (
+            "<table class='mystyle'><tbody>"
+            + "".join(
+                f"<tr><td>{key}</td><td>{value}</td></tr>"
+                for key, value in result.items()
+                if key not in ("room_temp_test_plot_df", "electric_test_plot_df", "gas_test_plot_df")
+            )
+            + "</tbody></table>"
+        )
+        injection_dict = {
+            "title": "<h2>RC physics model refit</h2>",
+            "subsubtitle0": f"<h4>Deployed: {result['deployed']}</h4>",
+            "table1": table1,
+        }
+        for i, (room_name, df_plot) in enumerate(
+            result.get("room_temp_test_plot_df", {}).items()
+        ):
+            injection_dict[f"subsubtitle{i + 1}"] = (
+                f"<h4>{room_name}: honest held-out test - actual vs predicted room temperature</h4>"
+            )
+            injection_dict[f"figure_{i}"] = get_room_temp_test_plot_html(df_plot, room_name)
+        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        return "EMHASS >> Action rc-model-refit executed... \n", 200
+
+    # rc-model-tune
+    if action_name == "rc-model-tune":
+        action_str = " >> Performing an RC physics model tune..."
+        logger.info(action_str)
+        result = await tune_rc_model(input_data_dict, logger)
+        if result is None:
+            return await grab_log(action_str), 400
+
+        table1 = (
+            "<table class='mystyle'><tbody>"
+            + "".join(
+                f"<tr><td>{key}</td><td>{value}</td></tr>"
+                for key, value in result.items()
+                if key not in ("room_temp_test_plot_df", "electric_test_plot_df", "gas_test_plot_df")
+            )
+            + "</tbody></table>"
+        )
+        injection_dict = {
+            "title": "<h2>RC physics model tune</h2>",
+            "subsubtitle0": f"<h4>Deployed: {result['deployed']}</h4>",
+            "table1": table1,
+        }
+        for i, (room_name, df_plot) in enumerate(
+            result.get("room_temp_test_plot_df", {}).items()
+        ):
+            injection_dict[f"subsubtitle{i + 1}"] = (
+                f"<h4>{room_name}: honest held-out test - actual vs predicted room temperature</h4>"
+            )
+            injection_dict[f"figure_{i}"] = get_room_temp_test_plot_html(df_plot, room_name)
+        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        return "EMHASS >> Action rc-model-tune executed... \n", 200
+
+    # pv-horizon-refit
+    if action_name == "pv-horizon-refit":
+        action_str = " >> Performing a PV shading/horizon model refit..."
+        logger.info(action_str)
+        result = await refit_pv_horizon_model(input_data_dict, logger)
+        if result is None:
+            return await grab_log(action_str), 400
+
+        _table1_excluded_keys = (
+            "pv_horizon_profile",
+            "pv_horizon_profile_per_panel",
+            "blind_azimuths_combined",
+            "blind_azimuths_per_panel",
+            "pv_horizon_partial_transmittance",
+            "pv_horizon_partial_transmittance_per_panel",
+            "self_shading_curve_combined",
+            "self_shading_curve_per_panel",
+            "sun_path_envelope",
+        )
+        table1 = "<table class='mystyle'><tbody>" + "".join(
+            f"<tr><td>{key}</td><td>{value}</td></tr>"
+            for key, value in result.items()
+            if key not in _table1_excluded_keys
+        ) + "</tbody></table>"
+        injection_dict = {
+            "title": "<h2>PV horizon/shading model refit</h2>",
+            "subsubtitle0": (
+                f"<h4>{result['n_shaded_instants']} shaded instant(s) over "
+                f"{result['n_observations']} observations</h4>"
+            ),
+            "table1": table1,
+        }
+        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        return "EMHASS >> Action pv-horizon-refit executed... \n", 200
 
     # regressor-model-fit
     if action_name == "regressor-model-fit":

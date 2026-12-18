@@ -10572,14 +10572,17 @@ async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhas
             # heating_curve support, utils.py, regardless of self-learning
             # status - a more realistic COP estimate than the flat
             # "supply_temperature" constant above, for free). Only a room
-            # that ALSO gets ARX dispatch (heatpump_dispatch_model=arx_model), in a heat-source group
-            # with exactly one member, gets the further step of treating
-            # supply temperature as a genuine MILP decision variable (see
-            # optimization.py) - anything else falls back to today's
-            # two-pass dispatch, with a visible reason surfaced in this
-            # room's own refit/tune/forecast result (not just a debug log)
-            # so switching this mode on never silently gives less than the
-            # user thinks they're getting.
+            # that ALSO gets ARX or RC-physics dispatch
+            # (heatpump_dispatch_model=arx_model/rc_model), in a heat-source
+            # group with exactly one member, gets the further step of
+            # treating supply temperature as a genuine MILP decision
+            # variable (optimization.py::
+            # _add_self_learning_dispatch_milp_constraints/
+            # _add_rc_physics_dispatch_milp_constraints) - anything else
+            # falls back to today's two-pass dispatch, with a visible reason
+            # surfaced in this room's own refit/tune/forecast result (not
+            # just a debug log) so switching this mode on never silently
+            # gives less than the user thinks they're getting.
             room_unit_index = int(room_unit[i]) if i < len(room_unit) else 0
             unit = _resolve_room_heatpump_unit(heatpump_units, room_unit_index, name, logger)
             supply_temp_mode = unit["control_mode"]
@@ -10687,15 +10690,35 @@ async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhas
                     )
                 else:
                     thermal_cfg["rc_physics_dispatch"] = {"params": dict(room_rc_params)}
+                    # weather_curve's exact-MILP dispatch (optimization.py::
+                    # _add_rc_physics_dispatch_milp_constraints) only needs
+                    # this room's own fitted RC-physics params (just set
+                    # above) plus a single-member heat-source group - unlike
+                    # the ARX path, no separate whole-house electric-draw
+                    # regression is needed, since the RC model's own Carnot-
+                    # COP physics (thermal_mass_physics._cop_carnot_vectorized)
+                    # already gives an exact electric-power relationship once
+                    # supply_temp is resolved per-candidate - see that
+                    # method's own docstring.
+                    if supply_temp_mode == "weather_curve":
+                        if heat_source_group_member_count != 1:
+                            thermal_cfg["dispatch_mode_fallback_reason"] = (
+                                f"two-pass (fallback - {heat_source_group_member_count} "
+                                "shared heat-source group members, weather-curve exact-MILP "
+                                "needs exactly 1)"
+                            )
+                        else:
+                            thermal_cfg["supply_temp_is_decision_variable"] = True
             if (
                 supply_temp_mode == "weather_curve"
-                and use_self_learning
+                and (use_self_learning or use_rc_model)
                 and "dispatch_mode_fallback_reason" not in thermal_cfg
                 and not thermal_cfg.get("supply_temp_is_decision_variable")
             ):
                 thermal_cfg["dispatch_mode_fallback_reason"] = (
                     "two-pass (fallback - weather_curve requires "
-                    "heatpump_dispatch_model=arx_model with a fitted model for this room)"
+                    "heatpump_dispatch_model=arx_model or rc_model with a fitted "
+                    "model for this room)"
                 )
             if use_physics:
                 # All 4 required keys set together: _add_thermal_battery_constraints

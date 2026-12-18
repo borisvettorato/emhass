@@ -1732,22 +1732,34 @@ def _fit_temperature_params(
         regularization_overrides below for that case specifically).
     :param regularization_overrides: optional {param_name: value} for the 6
         facade-orientation parameters (facade_azimuth_deg/facade_tilt_deg,
-        facade2_*, facade3_*), plus mass_tau_h/tau_emit_h (a building-mass-
+        facade2_*, facade3_*), mass_tau_h/tau_emit_h (a building-mass-
         class/emitter-type based prior - see mass_tau_h_anchor_from_building_class/
-        tau_emit_h_anchor_from_emitter_type) - unlike fixed_overrides, the
-        parameter STAYS in the free/fittable search, just regularised MUCH
-        more strongly (_CONFIGURED_PRIOR_REG_WEIGHT, 10x the default
+        tau_emit_h_anchor_from_emitter_type), carnot_efficiency (only
+        meaningful with fit_electric_power=True), and
+        boiler_efficiency/heatpump_capacity_slope_w_per_c/
+        heatpump_capacity_ref_w (only meaningful with
+        fit_gas_consumption=True - heatpump_capacity_ref_w gets NO default
+        anchor at all, same "fully free unless configured" treatment as
+        mass_tau_h/tau_emit_h, letting it "absorb the true scale" by
+        default; heatpump_capacity_slope_w_per_c biased toward 0 (less
+        negative = capacity holds up better in the cold) lets a caller bias
+        the gas/electric split toward "heat pump keeps carrying load
+        instead of gas, even at low outdoor temperatures" without a hard
+        pin) - unlike fixed_overrides, the parameter STAYS in the
+        free/fittable search, just regularised MUCH more strongly
+        (_CONFIGURED_PRIOR_REG_WEIGHT, 10x the default
         _DEFAULT_PRIOR_REG_WEIGHT) toward the given value instead of the
         usual default anchor (south/vertical for facade1, each slot's own
         DEFAULT_X0 seed for facade2/facade3; NO default anchor at all for
-        mass_tau_h/tau_emit_h - see the regularisation array below, they
-        stay fully unregularised/free exactly like today whenever absent
-        from this dict). A known/estimated value becomes "hard to move
-        away from" rather than "impossible to move away from" - resists
-        the kind of wandering seen on short/noisy refit windows while
-        still letting strong, sustained real data correct a wrong
-        estimate, matching this codebase's "configurable, but still
-        genuinely self-learning" design principle (see module docstring).
+        mass_tau_h/tau_emit_h/heatpump_capacity_ref_w - see the
+        regularisation array below, they stay fully unregularised/free
+        exactly like today whenever absent from this dict). A known/
+        estimated value becomes "hard to move away from" rather than
+        "impossible to move away from" - resists the kind of wandering
+        seen on short/noisy refit windows while still letting strong,
+        sustained real data correct a wrong estimate, matching this
+        codebase's "configurable, but still genuinely self-learning"
+        design principle (see module docstring).
     :param channel_schema: this room's dynamically-sized opening channels
         (see OpeningChannel) - appended after the fixed PARAM_NAMES core
         for every name/bounds/default purpose in this function
@@ -1988,9 +2000,26 @@ def _fit_temperature_params(
             # heatpump_capacity_slope_w_per_c: weakly identified without a
             # wide outdoor-temperature range inside the fit window - same
             # "regularised toward a neutral default, real sustained data
-            # can still move it" treatment as cop_sensitivity above.
+            # can still move it" treatment as cop_sensitivity above. Routed
+            # through _prior_reg_term (not a bare hardcoded term) so a
+            # caller-supplied regularization_overrides["heatpump_capacity_slope_w_per_c"]
+            # - e.g. a near-0 anchor to bias the fit toward "capacity barely
+            # drops with cold, heat pump keeps carrying load instead of
+            # gas" - actually takes effect instead of being silently
+            # ignored; default anchor/scale (0.0/500.0) and weight
+            # (_DEFAULT_PRIOR_REG_WEIGHT) are unchanged from before this fix.
             slope_idx = PARAM_NAMES.index("heatpump_capacity_slope_w_per_c")
-            reg_list.append((params[slope_idx] / 500.0) * 0.03)
+            reg_list.append(_prior_reg_term(params, slope_idx, 0.0, 500.0))
+            # heatpump_capacity_ref_w: NO term at all unless the caller
+            # actually configures regularization_overrides["heatpump_capacity_ref_w"]
+            # (same "fully free unless configured" treatment mass_tau_h/
+            # tau_emit_h get below) - stays free to "absorb the true scale"
+            # by default (see this method's own docstring above), but lets
+            # a caller bias it toward a known/assumed-high capacity (e.g.
+            # the heat pump's own rated output) instead of a hard pin.
+            if "heatpump_capacity_ref_w" in regularization_overrides:
+                ref_idx = PARAM_NAMES.index("heatpump_capacity_ref_w")
+                reg_list.append(_prior_reg_term(params, ref_idx, DEFAULT_X0[ref_idx], DEFAULT_X0[ref_idx]))
         reg = np.array(reg_list, dtype=float)
         return np.concatenate([res, reg])
 

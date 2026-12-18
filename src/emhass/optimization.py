@@ -593,6 +593,16 @@ def _linearize_binary_times_continuous(
     return z
 
 
+# Number of discretized supply-temperature candidates
+# _add_rc_physics_dispatch_milp_constraints uses to exactly linearize the
+# Carnot-COP ratio's nonlinearity in supply_temp (one-hot selection, see
+# that method's own docstring). Trades MILP size against how finely the COP
+# curve is resolved: each extra candidate adds one more one-hot binary per
+# timestep, on top of the single heat_source_on binary every timestep
+# already has.
+_RC_WEATHER_CURVE_SUPPLY_CANDIDATES = 5
+
+
 class Optimization:
     r"""
     Optimize the deferrable load and battery energy dispatch problem using \
@@ -8841,6 +8851,361 @@ class Optimization:
         heating_demand_arr = np.zeros(n)
         return T_air, heating_demand_arr, None, penalty_term
 
+    def _add_rc_physics_dispatch_milp_constraints(
+        self, constraints, k, hc, data_opt, def_init_temp,
+        room_blind_positions=None, room_opening_open=None, room_door_open=None,
+    ):
+        """RC-physics dispatch for a room dispatched via
+        heatpump_dispatch_model=rc_model whose resolved heat pump unit
+        (heatpump_room_unit -> Heat Pump Units, see
+        utils.py::_load_heatpump_units) has control_mode == "weather_curve",
+        and whose heat-source group has exactly one member (see utils.py::
+        _append_room_thermal_loads's supply_temp_is_decision_variable
+        marker) - promotes supply/flow temperature to a genuine per-timestep
+        MILP decision variable, bounded by this room's own weather curve,
+        instead of _add_rc_physics_dispatch_constraints's frozen-supply-
+        temperature/two-pass-reference-trajectory approach.
+
+        Same 4-state recurrence (T_air/T_mass/T_wall/Q_emit,
+        thermal_mass_physics._simulate_open_loop reformulated as CVXPY
+        constraints) as _add_rc_physics_dispatch_constraints, with two
+        differences:
+
+        - heat_source_on: a per-timestep MILP binary (replacing the
+          continuous duty_expr that method derives from
+          p_deferrable[k]/nominal_power) - avoiding compressor
+          short-cycling, the same simplification
+          _add_self_learning_dispatch_milp_constraints already makes for
+          the ARX weather_curve path, and for the same reason: an exact
+          (not relaxed) linearization of "gate X through duty" needs duty
+          to be genuinely boolean - McCormick on a continuous duty would
+          only be a relaxation.
+        - supply_temp: a genuine per-timestep decision variable instead of
+          a frozen hc["supply_temperature"] constant.
+
+        The Carnot-COP ratio's nonlinearity in supply_temp (both
+        emit_raw's cop_scale correction and the electric-power COP
+        division below) is handled EXACTLY via a per-timestep discretized
+        candidate grid (_RC_WEATHER_CURVE_SUPPLY_CANDIDATES values spanning
+        [min_supply, curve_anchor[i]]) plus a one-hot selection binary -
+        each candidate's cop/cop_scale/1-over-cop is a precomputed numpy
+        constant, so selecting one via an exact binary-times-continuous
+        product (_linearize_binary_times_continuous) keeps the whole
+        reformulation exact. A first-order Taylor expansion and a direct
+        McCormick relaxation of the ratio were tried first and both proved
+        exploitable by the solver (degenerate, physically-meaningless
+        supply_temp/COP combinations sitting at the relaxation's corners,
+        not the true ratio) - the discretized-candidate approach has no
+        such gap, at the cost of _RC_WEATHER_CURVE_SUPPLY_CANDIDATES - 1
+        extra one-hot binaries per timestep.
+
+        Electric power (p_deferrable[k]) is pinned to this room's own
+        Q_emit (the SAME lagged emitter-heat state the room-temperature
+        equation uses, not the instantaneous emit_raw injection) scaled to
+        Watts via emitter_power_scale_w and divided by the selected
+        candidate's COP - the same convention thermal_mass_physics.
+        _simulate_open_loop's own electric_pred_series uses when fitting,
+        so live dispatch prices exactly the quantity the model was fit
+        against. Unlike the ARX path's electric prediction, this is NOT
+        separately gated through heat_source_on: Q_emit only ever grows
+        while heat_source_on gates emit_raw on, so it (and the electric
+        power tied to it) already decay on their own once heat_source_on
+        turns off, without a further gate.
+
+        Gas/hybrid delivery splitting (heatpump_is_hybrid,
+        thermal_mass_physics._split_heat_pump_gas_w) is a refit-time-only
+        concept in this codebase - _add_rc_physics_dispatch_constraints's
+        own dispatch equation doesn't cost or split it either - so it is
+        out of scope here too, matching that method's existing scope
+        exactly.
+
+        :param room_blind_positions/room_opening_open/room_door_open: see
+            _add_rc_physics_dispatch_constraints's own docstring for these.
+        :return: (T_air, heating_demand_arr, None, penalty_term,
+            supply_temp, heat_source_on) - the extra two match
+            _add_self_learning_dispatch_milp_constraints's own return
+            shape, for the same supply_temp_targets[k] bookkeeping in the
+            caller.
+        """
+        from emhass.thermal.thermal_mass_physics import (
+            _COP_REFERENCE_OUTDOOR_C,
+            DEFAULT_X0,
+            PARAM_NAMES,
+            _cop_carnot_vectorized,
+            _facade_poa_vectorized,
+            _facade_trig,
+        )
+
+        rc = hc["rc_physics_dispatch"]
+        n = self.num_timesteps
+        p = rc.get("params", {}) or {}
+        param_values = [
+            float(p[name]) if name in p and p[name] is not None else float(DEFAULT_X0[i])
+            for i, name in enumerate(PARAM_NAMES)
+        ]
+        (
+            tau_emit, emit_gain, ua_base, ua_wind, _ua_wind_sin, _ua_wind_cos,
+            mass_tau, mass_gain, solar_gain, solar_alt_sin_gain, solar_alt_cos_gain,
+            solar_az_sin_gain, solar_az_cos_gain, bias, wall_tau, wall_solar_gain,
+            wall_to_mass_weight, door_open_extra_loss, window_solar_radiative_fraction,
+            facade_azimuth_deg, facade_tilt_deg,
+            _facade2_azimuth_deg, _facade2_tilt_deg, _facade3_azimuth_deg, _facade3_tilt_deg,
+            carnot_efficiency, emitter_power_scale_w, cop_sensitivity,
+            _heatpump_capacity_ref_w, _heatpump_capacity_slope_w_per_c, _boiler_efficiency,
+        ) = param_values
+        effective_opening_loss = float(door_open_extra_loss)
+
+        params = self.param_thermal.get(k, {})
+        start_temperature = (
+            def_init_temp[k]
+            if def_init_temp is not None and k < len(def_init_temp) and def_init_temp[k] is not None
+            else hc.get("start_temperature", 20.0)
+        )
+        start_temperature = float(start_temperature) if start_temperature is not None else 20.0
+        if "start_temp" in params:
+            params["start_temp"].value = start_temperature
+
+        outdoor_arr = self._get_clean_outdoor_temp(data_opt, n)
+        wind_arr = self._get_clean_weather_col(data_opt, "wind_speed", n, default=0.0)
+        ghi_arr = self._get_clean_weather_col(data_opt, "ghi", n, default=0.0)
+        dni_arr = self._get_clean_weather_col(data_opt, "dni", n, default=0.0)
+        dhi_arr = self._get_clean_weather_col(data_opt, "dhi", n, default=0.0)
+        elev_arr = self._get_clean_weather_col(data_opt, "solar_elevation", n, default=0.0)
+        az_arr = self._get_clean_weather_col(data_opt, "solar_azimuth", n, default=0.0)
+        sun_alt_sin_arr = np.sin(np.radians(elev_arr))
+        sun_alt_cos_arr = np.cos(np.radians(elev_arr))
+        sun_az_sin_arr = np.sin(np.radians(az_arr))
+        sun_az_cos_arr = np.cos(np.radians(az_arr))
+
+        cos_tilt, sin_tilt, cos_az, sin_az = _facade_trig(facade_azimuth_deg, facade_tilt_deg)
+        poa_arr = _facade_poa_vectorized(
+            ghi_arr, dni_arr, dhi_arr, sun_alt_sin_arr, sun_alt_cos_arr, sun_az_sin_arr, sun_az_cos_arr,
+            cos_tilt, sin_tilt, cos_az, sin_az,
+        )
+        # horizontal_weight/facade_weight are _simulate_open_loop's own
+        # hardcoded defaults (0.35/0.65), same reuse as
+        # _add_rc_physics_dispatch_constraints.
+        q_solar_arr = np.maximum(0.0, 0.35 * ghi_arr + 0.65 * poa_arr) / 1000.0
+
+        wall_target_arr = outdoor_arr + wall_solar_gain * q_solar_arr
+        direction_loss_arr = np.maximum(0.0, ua_base + ua_wind * wind_arr)
+
+        blind_position = (
+            room_blind_positions[k]
+            if room_blind_positions is not None
+            and k < len(room_blind_positions)
+            and room_blind_positions[k] is not None
+            else float(hc.get("blind_position", 0.0))
+        )
+        opening_open_k = (
+            room_opening_open is not None and k < len(room_opening_open) and bool(room_opening_open[k])
+        )
+        door_open_k = (
+            room_door_open is not None and k < len(room_door_open) and bool(room_door_open[k])
+        )
+        door_now = np.zeros(n - 1)
+        if opening_open_k or door_open_k:
+            door_now[0] = 1.0
+        loss_coeff_sliced = direction_loss_arr[1:] + effective_opening_loss * door_now
+
+        solar_direction_gain_arr = (
+            solar_gain
+            + solar_alt_sin_gain * sun_alt_sin_arr
+            + solar_alt_cos_gain * sun_alt_cos_arr
+            + solar_az_sin_gain * sun_az_sin_arr
+            + solar_az_cos_gain * sun_az_cos_arr
+        )
+        window_solar_total_arr = (
+            np.maximum(0.0, solar_direction_gain_arr) * q_solar_arr * (1.0 - blind_position)
+        )
+        window_solar_convective_arr = (1.0 - window_solar_radiative_fraction) * window_solar_total_arr
+        window_solar_radiative_arr = window_solar_radiative_fraction * window_solar_total_arr
+
+        heating_curve = hc["heating_curve"]
+        min_supply = float(heating_curve.get("min_supply", 25.0))
+        curve_anchor = utils.apply_heating_curve(heating_curve, outdoor_arr)
+
+        nominal_power = float(self.plant_conf.get("heatpump_nominal_power", 0.0) or 0.0)
+        if nominal_power <= 0:
+            raise ValueError(
+                f"Load {k}: weather_curve exact-MILP dispatch requires "
+                "plant_conf['heatpump_nominal_power'] > 0."
+            )
+        heat_source_on = cp.Variable(n, boolean=True, name=f"rc_heat_source_on_{k}")
+        p_deferrable = self.vars["p_deferrable"][k]
+        # No p_deferrable <= nominal_power * heat_source_on cap here, unlike
+        # _add_self_learning_dispatch_milp_constraints's own "extra safety
+        # rail while on": there, electric_pred is itself explicitly gated
+        # through heat_source_on, so the cap is merely redundant. Here,
+        # p_deferrable is pinned (below) to a quantity derived from Q_emit -
+        # the SAME lagged emitter state the room equation uses, which keeps
+        # decaying for several steps after heat_source_on flips to 0 (not
+        # gated to 0 itself). A nominal_power * heat_source_on cap would
+        # then force p_deferrable to 0 immediately while the pinned value
+        # is still positive - a genuine infeasibility, not just slack -
+        # every time the heat source ever turns off. The generic
+        # deferrable-load framework already bounds p_deferrable to
+        # [0, nominal_power_of_deferrable_loads[k]] on its own (the
+        # continuous/non-semi-cont branch in the main per-load loop), which
+        # is enough.
+
+        # Discretized supply-temperature candidate grid (shape (n, N)) - see
+        # this method's own docstring for why this, not McCormick/Taylor, is
+        # the exact way to handle the Carnot-COP ratio's nonlinearity in
+        # supply_temp. Every candidate-dependent quantity below is a plain
+        # numpy array (precomputed constants), never a cp.Expression.
+        num_candidates = _RC_WEATHER_CURVE_SUPPLY_CANDIDATES
+        frac = np.linspace(0.0, 1.0, num_candidates)
+        supply_candidates = min_supply + np.outer(curve_anchor - min_supply, frac)  # (n, N)
+        outdoor_col = outdoor_arr[:, None]
+        cop_candidates = _cop_carnot_vectorized(carnot_efficiency, supply_candidates, outdoor_col)
+        cop_ref_candidates = _cop_carnot_vectorized(
+            carnot_efficiency, supply_candidates, np.full_like(outdoor_col, _COP_REFERENCE_OUTDOOR_C)
+        )
+        cop_scale_candidates = np.clip(
+            1.0 + cop_sensitivity * (cop_candidates - cop_ref_candidates), 0.1, None
+        )
+        inv_cop_candidates = 1.0 / cop_candidates
+
+        z = cp.Variable((n, num_candidates), boolean=True, name=f"rc_supply_cand_{k}")
+        constraints.append(cp.sum(z, axis=1) == 1)
+        supply_temp = cp.sum(cp.multiply(z, supply_candidates), axis=1)
+
+        T_air = cp.Variable(n, name=f"rc_air_{k}")
+        T_mass = cp.Variable(n, name=f"rc_mass_{k}")
+        T_wall = cp.Variable(n, name=f"rc_wall_{k}")
+        Q_emit = cp.Variable(n, name=f"rc_qemit_{k}")
+        constraints.append(T_air[0] == start_temperature)
+        constraints.append(T_mass[0] == start_temperature)
+        constraints.append(T_wall[0] == start_temperature)
+        constraints.append(Q_emit[0] == 0.0)
+
+        emit_alpha = float(np.clip(self.time_step / max(tau_emit, 1e-6), 0.0, 1.0))
+        mass_alpha = float(np.clip(self.time_step / max(mass_tau, 1e-6), 0.0, 1.0))
+        wall_alpha = float(np.clip(self.time_step / max(wall_tau, 1e-6), 0.0, 1.0))
+
+        # Generous fixed big-M bounds, same "valid, not tight" convention
+        # _add_self_learning_dispatch_milp_constraints uses - correctness of
+        # _linearize_relu/_linearize_binary_times_continuous only needs the
+        # bound to actually contain every feasible value, not to be tight.
+        temp_delta_bound = 150.0
+        cop_scale_bound = float(max(3.5, np.max(cop_scale_candidates) * 1.2))
+        h_scaled_bound = temp_delta_bound * cop_scale_bound
+
+        room_last = T_air[:-1]
+        delta_supply_expr = supply_temp[1:] - room_last
+        h, _ = _linearize_relu(
+            constraints, delta_supply_expr, -temp_delta_bound, temp_delta_bound, name=f"rc{k}_dsup"
+        )
+        # h * cop_scale[1:], exact via the same one-hot z used for supply_temp
+        # itself: h_j = z[1:, j] * h (exact binary-times-continuous), then the
+        # constant-weighted sum over j equals h * cop_scale[1:] exactly, since
+        # z is one-hot (only one term is ever nonzero).
+        h_scaled = 0
+        for j in range(num_candidates):
+            h_j = _linearize_binary_times_continuous(
+                constraints, z[1:, j], h, 0.0, temp_delta_bound, name=f"rc{k}_hcand{j}"
+            )
+            h_scaled = h_scaled + cp.multiply(cop_scale_candidates[1:, j], h_j)
+        # Gate through heat_source_on, same rationale
+        # _add_self_learning_dispatch_milp_constraints's own delta_supply
+        # gating docstring gives: supply_temp is a free decision variable
+        # bounded only by the weather curve, independent of heat_source_on,
+        # so an ungated term would let the solver buy "free" predicted
+        # warming at zero electricity cost while heat_source_on=0.
+        emit_raw_expr = _linearize_binary_times_continuous(
+            constraints, heat_source_on[1:], h_scaled, 0.0, h_scaled_bound, name=f"rc{k}_emitgated"
+        )
+
+        constraints.append(Q_emit[1:] == Q_emit[:-1] + emit_alpha * (emit_raw_expr - Q_emit[:-1]))
+        constraints.append(T_wall[1:] == T_wall[:-1] + wall_alpha * (wall_target_arr[1:] - T_wall[:-1]))
+        mass_target_expr = T_air[:-1] + wall_to_mass_weight * (T_wall[1:] - T_air[:-1])
+        constraints.append(
+            T_mass[1:]
+            == T_mass[:-1]
+            + mass_alpha * (mass_target_expr - T_mass[:-1])
+            + self.time_step * window_solar_radiative_arr[1:]
+        )
+        d_air_dt_expr = (
+            emit_gain * Q_emit[1:]
+            + window_solar_convective_arr[1:]
+            - cp.multiply(loss_coeff_sliced, T_air[:-1] - outdoor_arr[1:])
+            + mass_gain * (T_mass[1:] - T_air[:-1])
+            + bias
+        )
+        constraints.append(T_air[1:] == T_air[:-1] + self.time_step * d_air_dt_expr)
+
+        # Electric power: Q_emit[1:] (the SAME lagged state feeding the room
+        # equation above, not the instantaneous emit_raw_expr) scaled to
+        # Watts and divided by the selected candidate's own COP - see this
+        # method's own docstring for why this, not emit_raw_expr, is the
+        # right quantity to cost. The one-hot selection (McCormick) is done
+        # on Q_emit itself - bounded by the same, already-small
+        # h_scaled_bound used above - NOT on Q_emit already scaled to Watts:
+        # multiplying by emitter_power_scale_w (a fit constant that can run
+        # into the tens of thousands, see thermal_mass_physics.PARAM_NAMES's
+        # own regularization-bound comment) before the McCormick bound would
+        # make that bound's own magnitude the product of two independent
+        # Big-Ms, which HiGHS's default feasibility tolerance cannot resolve
+        # against the problem's other, far smaller coefficients (confirmed:
+        # an otherwise-identical standalone reproduction with that ordering
+        # let HiGHS report "optimal" for a solution that did not actually
+        # satisfy its own McCormick inequalities). Scaling by
+        # emitter_power_scale_w AFTER the exact selection is a plain affine
+        # multiply - no Big-M of its own, so it cannot reintroduce the
+        # problem regardless of how large that fit constant is.
+        qemit_selected = 0
+        for j in range(num_candidates):
+            q_j = _linearize_binary_times_continuous(
+                constraints, z[1:, j], Q_emit[1:], 0.0, h_scaled_bound,
+                name=f"rc{k}_qcand{j}",
+            )
+            qemit_selected = qemit_selected + cp.multiply(inv_cop_candidates[1:, j], q_j)
+        electric_pred = qemit_selected * emitter_power_scale_w
+        constraints.append(p_deferrable[1:] == electric_pred)
+
+        sense = utils.normalize_heat_cool_mode(
+            hc.get("sense") or "heat", field_name="sense", context=f"Load {k} rc_physics_dispatch_milp"
+        )
+        min_temperatures_list = hc.get("min_temperatures", [])
+        max_temperatures_list = hc.get("max_temperatures", [])
+        min_temps_param = params.get("min_temps")
+        max_temps_param = params.get("max_temps")
+        if min_temps_param is not None and max_temps_param is not None:
+            min_temps_arr = self._pad_temp_array(min_temperatures_list, n, 18.0)
+            max_temps_arr = self._pad_temp_array(max_temperatures_list, n, 26.0)
+            min_temps_arr, max_temps_arr = self._relax_opening_temp_bounds(
+                min_temps_arr, max_temps_arr, opening_open_k
+            )
+            min_temps_param.value = min_temps_arr
+            max_temps_param.value = max_temps_arr
+        elif min_temps_param is not None:
+            min_temps_param.value = self._pad_temp_array(min_temperatures_list, n, 18.0)
+        elif max_temps_param is not None:
+            max_temps_param.value = self._pad_temp_array(max_temperatures_list, n, 26.0)
+        penalty_term = self._add_thermal_battery_bounds_and_penalty(
+            constraints,
+            k,
+            hc,
+            T_air,
+            n,
+            min_temps_param,
+            max_temps_param,
+            min_temperatures_list,
+            max_temperatures_list,
+            sense,
+            p_deferrable,
+        )
+        # Tiny tie-breaker nudge toward the lowest legal supply_temp, same
+        # rationale as _add_self_learning_dispatch_milp_constraints's own
+        # supply_temp_nudge - otherwise a solve where heat_source_on=0
+        # throughout leaves supply_temp genuinely free/indifferent anywhere
+        # in [min_supply, curve_anchor].
+        supply_temp_nudge = -1e-6 * cp.sum(supply_temp)
+        penalty_term = supply_temp_nudge if penalty_term is None else penalty_term + supply_temp_nudge
+        heating_demand_arr = np.zeros(n)
+        return T_air, heating_demand_arr, None, penalty_term, supply_temp, heat_source_on
+
     def _add_thermal_battery_constraints(
         self, constraints, k, data_opt, p_load, room_blind_positions=None
     ):
@@ -11385,13 +11750,23 @@ class Optimization:
                         )
                 elif k in rc_rooms:
                     hc_k = self.optim_conf["def_load_config"][k]["thermal_battery"]
-                    pred_temp, heat_demand, q_input_var, penalty_term = (
-                        self._add_rc_physics_dispatch_constraints(
+                    if hc_k.get("supply_temp_is_decision_variable"):
+                        (
+                            pred_temp, heat_demand, q_input_var, penalty_term,
+                            supply_temp_var, _heat_source_on_var,
+                        ) = self._add_rc_physics_dispatch_milp_constraints(
                             constraints, k, hc_k, data_opt, def_init_temp,
-                            aggregate_duty_expr,
                             room_blind_positions=room_blind_positions,
                         )
-                    )
+                        supply_temp_targets[k] = supply_temp_var
+                    else:
+                        pred_temp, heat_demand, q_input_var, penalty_term = (
+                            self._add_rc_physics_dispatch_constraints(
+                                constraints, k, hc_k, data_opt, def_init_temp,
+                                aggregate_duty_expr,
+                                room_blind_positions=room_blind_positions,
+                            )
+                        )
                 else:
                     pred_temp, heat_demand, q_input_var, penalty_term = (
                         self._add_thermal_battery_constraints(

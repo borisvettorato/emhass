@@ -600,7 +600,7 @@ def _linearize_binary_times_continuous(
 # curve is resolved: each extra candidate adds one more one-hot binary per
 # timestep, on top of the single heat_source_on binary every timestep
 # already has.
-_RC_WEATHER_CURVE_SUPPLY_CANDIDATES = 5
+_RC_WEATHER_CURVE_SUPPLY_CANDIDATES = 2
 
 
 class Optimization:

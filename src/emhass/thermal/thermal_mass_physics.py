@@ -164,7 +164,7 @@ class ThermalInputs:
     # signal_b, for an interaction channel) is a 0/1 array aligned with
     # `index`, resolved once in _prepare_inputs/_slice_inputs exactly
     # like door_open is today.
-    opening_channels: list["OpeningChannelSignal"] | None = None
+    opening_channels: list[OpeningChannelSignal] | None = None
     # Raw irradiance components - q_solar (the facade-projected, blended
     # solar proxy) is no longer precomputed once outside the fit loop,
     # since facade_azimuth_deg/facade_tilt_deg are now FITTABLE parameters

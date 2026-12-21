@@ -58,7 +58,7 @@ import pytz
 from pvlib.irradiance import disc
 from pvlib.location import Location
 from pvlib.modelchain import ModelChain
-from pvlib.pvsystem import PVSystem
+from pvlib.pvsystem import Array, FixedMount, PVSystem
 from pvlib.solarposition import get_solarposition
 from pvlib.temperature import TEMPERATURE_MODEL_PARAMETERS
 from sklearn.metrics import mean_squared_error, r2_score

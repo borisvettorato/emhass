@@ -62,7 +62,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from emhass.thermal.thermal_mass_physics import PARAM_NAMES, ThermalInputs, _facade_poa_scalar, _facade_trig
+from emhass.thermal.thermal_mass_physics import (
+    PARAM_NAMES,
+    ThermalInputs,
+    _facade_poa_scalar,
+    _facade_trig,
+)
 
 # Physical informativeness gate on RC's own solar proxy (q_solar, already
 # scaled roughly to a 0-1 range by the same horizontal/facade blend

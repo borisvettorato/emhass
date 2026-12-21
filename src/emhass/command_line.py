@@ -4088,7 +4088,20 @@ def _fit_score_rc_model(
     :param warm_start_from: forwarded to _fit_temperature_params's own
         warm_start_from - see that parameter's own docstring.
     :param fit_electric_power: forwarded to _fit_temperature_params's own
-        fit_electric_power - see that parameter's own docstring.
+        fit_electric_power - see that parameter's own docstring. Unless
+        fixed_overrides already pins carnot_efficiency (the
+        _fit_new_channels_only case - every core param, these two
+        included, already frozen at its previously-persisted value), this
+        is NOT a single joint call: the core temperature-path parameters
+        are fit first, alone, then frozen (cop_sensitivity forced to 0.0,
+        not just frozen at its own temperature-only value - see
+        _fit_core's own comment below for why that distinction matters)
+        before carnot_efficiency/emitter_power_scale_w are fit, in a
+        second call, against the electric residual alone. A single joint
+        fit over every parameter at once let a noisy/stuck power sensor
+        drag the shared core parameters off their temperature-optimal
+        values to also help explain electricity - confirmed on real data
+        (90-day live window: val_mae ~0.5°C decoupled vs. >2°C jointly).
     :param fit_gas_consumption: forwarded to _fit_temperature_params's own
         fit_gas_consumption - see that parameter's own docstring. Requires
         fit_electric_power=True (enforced by the caller, see
@@ -4120,6 +4133,7 @@ def _fit_score_rc_model(
         offset order) and "phase_val_mae_mean".
     """
     from emhass.thermal.thermal_mass_physics import (
+        PARAM_NAMES,
         _fit_temperature_params,
         _prepare_inputs,
         _simulate_segmented,
@@ -4176,42 +4190,99 @@ def _fit_score_rc_model(
         mae = float(np.mean(np.abs(pred[finite] - inputs.room[finite])))
         return mae, pred, pred_electric, pred_gas
 
+    # See _fit_score_rc_model's own fit_electric_power docstring above for
+    # why this decouples into two _fit_temperature_params calls instead of
+    # one whenever fit_electric_power is on and the caller hasn't already
+    # pinned the energy params itself.
+    needs_decoupling = fit_electric_power and not (fixed_overrides and "carnot_efficiency" in fixed_overrides)
+    energy_param_names = {"carnot_efficiency", "emitter_power_scale_w"}
+    if fit_gas_consumption:
+        energy_param_names |= {
+            "heatpump_capacity_ref_w",
+            "heatpump_capacity_slope_w_per_c",
+            "boiler_efficiency",
+        }
+
+    def _fit_core(inputs, warm_start):
+        if not needs_decoupling:
+            return _fit_temperature_params(
+                inputs,
+                dt_h=dt_h,
+                segment_len=segment_len,
+                max_nfev=300,
+                regularization_overrides=regularization_overrides,
+                facade2_weight=facade2_weight,
+                facade3_weight=facade3_weight,
+                phase_offsets=phase_offsets,
+                warm_start_from=warm_start,
+                fit_electric_power=fit_electric_power,
+                fit_gas_consumption=fit_gas_consumption,
+                channel_schema=channel_schema,
+                fixed_overrides=fixed_overrides,
+            )
+        temp_params, _temp_info = _fit_temperature_params(
+            inputs,
+            dt_h=dt_h,
+            segment_len=segment_len,
+            max_nfev=300,
+            regularization_overrides=regularization_overrides,
+            facade2_weight=facade2_weight,
+            facade3_weight=facade3_weight,
+            phase_offsets=phase_offsets,
+            warm_start_from=warm_start,
+            fit_electric_power=False,
+            fit_gas_consumption=False,
+            channel_schema=channel_schema,
+            fixed_overrides=fixed_overrides,
+        )
+        room_param_names = PARAM_NAMES + [ch.param_name for ch in (channel_schema or [])]
+        # Freeze every temperature-path param at its just-fitted value,
+        # EXCEPT the energy params themselves and cop_sensitivity - forced
+        # to exactly 0.0 (not left at whatever the temperature-only fit
+        # above found it to be) so cop_scale_arr becomes a constant 1.0,
+        # severing carnot_efficiency's only remaining path into T_air.
+        # Merely freezing cop_sensitivity at its own fitted value isn't
+        # enough: any nonzero value still lets carnot_efficiency reach
+        # T_air through cop_scale_arr, re-coupling the two fits through a
+        # different path than the obvious (shared-residual-vector) one.
+        energy_fixed_overrides = {
+            name: float(value)
+            for name, value in zip(room_param_names, temp_params, strict=True)
+            if name not in energy_param_names and name != "cop_sensitivity"
+        }
+        energy_fixed_overrides["cop_sensitivity"] = 0.0
+        if fixed_overrides:
+            energy_fixed_overrides.update(fixed_overrides)
+        # No warm_start_from here - the free search space left is tiny (2
+        # to 5 params), so the usual 3-restart hedge stays cheap, and
+        # explores the known carnot_efficiency/emitter_power_scale_w
+        # degenerate ridge (see this function's own fit_electric_power
+        # docstring note - the split isn't physically meaningful on its
+        # own, only their product is) better than a single restart would.
+        return _fit_temperature_params(
+            inputs,
+            dt_h=dt_h,
+            segment_len=segment_len,
+            max_nfev=300,
+            regularization_overrides=regularization_overrides,
+            facade2_weight=facade2_weight,
+            facade3_weight=facade3_weight,
+            phase_offsets=phase_offsets,
+            warm_start_from=None,
+            fit_electric_power=True,
+            fit_gas_consumption=fit_gas_consumption,
+            channel_schema=channel_schema,
+            fixed_overrides=energy_fixed_overrides,
+        )
+
     thermal_inputs_train = _prepare_inputs(df_train, channel_schema=channel_schema, **prepare_kwargs)
-    params_train, _fit_info_train = _fit_temperature_params(
-        thermal_inputs_train,
-        dt_h=dt_h,
-        segment_len=segment_len,
-        max_nfev=300,
-        regularization_overrides=regularization_overrides,
-        facade2_weight=facade2_weight,
-        facade3_weight=facade3_weight,
-        phase_offsets=phase_offsets,
-        warm_start_from=warm_start_from,
-        fit_electric_power=fit_electric_power,
-        fit_gas_consumption=fit_gas_consumption,
-        channel_schema=channel_schema,
-        fixed_overrides=fixed_overrides,
-    )
+    params_train, _fit_info_train = _fit_core(thermal_inputs_train, warm_start_from)
     val_mae, _val_pred, _, _ = _score(
         _prepare_inputs(df_val, channel_schema=channel_schema, **prepare_kwargs), params_train
     )
 
     thermal_inputs_trainval = _prepare_inputs(df_trainval, channel_schema=channel_schema, **prepare_kwargs)
-    params_final, fit_info = _fit_temperature_params(
-        thermal_inputs_trainval,
-        dt_h=dt_h,
-        segment_len=segment_len,
-        max_nfev=300,
-        regularization_overrides=regularization_overrides,
-        facade2_weight=facade2_weight,
-        facade3_weight=facade3_weight,
-        phase_offsets=phase_offsets,
-        warm_start_from=warm_start_from,
-        fit_electric_power=fit_electric_power,
-        fit_gas_consumption=fit_gas_consumption,
-        channel_schema=channel_schema,
-        fixed_overrides=fixed_overrides,
-    )
+    params_final, fit_info = _fit_core(thermal_inputs_trainval, warm_start_from)
     # Test-split prediction/actual arrays are kept (not just reduced to a
     # scalar MAE) - free byproduct of the same simulate call, used by the
     # caller to build a train/test/pred plot DataFrame for ONLY the winning

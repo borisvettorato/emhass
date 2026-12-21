@@ -4,6 +4,7 @@ import ast
 import asyncio
 import copy
 import csv
+import decimal
 import html
 import itertools
 import logging
@@ -297,6 +298,32 @@ def forecast_starts_near(
         get_forecast_start(t, freq, time_zone, method_ts_round)
         for t in (now - grace, now, now + grace)
     }
+
+
+def validate_first_step_effective_time(value, start, freq, now):
+    """Return the effective instant, strictly inside the active grid step."""
+    message = "first_time_step_effective_time must be a timezone-aware ISO 8601 timestamp inside the active first step and not in the past"
+    if not isinstance(value, str) or len(value) > 64:
+        raise RuntimeParamError(message)
+    try:
+        effective = pd.Timestamp(datetime.fromisoformat(value))
+        start = pd.Timestamp(start)
+        now = pd.Timestamp(now)
+        if (
+            effective.tzinfo is None
+            or start.tzinfo is None
+            or not start < effective < start + freq
+            or not start <= now <= effective
+        ):
+            if effective.tzinfo is not None and now < start:
+                message += (
+                    "; the first step has not started yet, set method_ts_round to 'first' "
+                    "so that it is the running one"
+                )
+            raise ValueError(message)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeParamError(message) from exc
+    return effective
 
 
 def get_forecast_start(
@@ -1598,6 +1625,9 @@ def compile_heat_topology(topology: dict) -> dict:
         "operating_hours_of_each_deferrable_load": operating_hours,
         "set_deferrable_load_single_constant": [False] * num_loads,
         "set_deferrable_startup_penalty": startup_penalty,
+        "deferrable_power_change_cost": [0.0] * num_loads,
+        "def_previous_power": [0.0] * num_loads,
+        "def_previous_power_valid": [False] * num_loads,
         "deferrable_load_max_cost": [0.0] * num_loads,
         "set_deferrable_max_startups": max_startups,
         "start_timesteps_of_each_deferrable_load": [0] * num_loads,
@@ -1677,6 +1707,9 @@ _TOPOLOGY_REPLACED_KEYS = frozenset(
         "cost_forecast_per_deferrable_load",
         "set_deferrable_load_single_constant",
         "set_deferrable_startup_penalty",
+        "deferrable_power_change_cost",
+        "def_previous_power",
+        "def_previous_power_valid",
         "deferrable_load_max_cost",
         "set_deferrable_max_startups",
         "operating_hours_of_each_deferrable_load",
@@ -1784,6 +1817,9 @@ def _extend_optim_conf_with_compiled_topology(
         "operating_hours_of_each_deferrable_load": 0,
         "set_deferrable_load_single_constant": False,
         "set_deferrable_startup_penalty": 0.0,
+        "deferrable_power_change_cost": 0.0,
+        "def_previous_power": 0.0,
+        "def_previous_power_valid": False,
         "deferrable_load_max_cost": 0.0,
         "set_deferrable_max_startups": 0,
         "start_timesteps_of_each_deferrable_load": 0,
@@ -1818,6 +1854,8 @@ def _extend_optim_conf_with_compiled_topology(
         ("def_current_on_timesteps", 0),
         ("def_current_off_timesteps", 0),
         ("def_current_power", 0.0),
+        ("def_previous_power", 0.0),
+        ("def_previous_power_valid", False),
         ("def_current_operating_timesteps", 0),
     ):
         existing = optim_conf.get(key)
@@ -2882,6 +2920,8 @@ async def treat_runtimeparams(
     params["retrieve_hass_conf"].update(retrieve_hass_conf)
     params["optim_conf"].update(optim_conf)
     params["plant_conf"].update(plant_conf)
+    # Read before the request overrides it: the web server's loop follows the saved value.
+    saved_continual_publish = params["retrieve_hass_conf"].get("continual_publish")
 
     # Check defaults on HA retrieved config
     default_currency_unit = "€"
@@ -2987,6 +3027,9 @@ async def treat_runtimeparams(
     # passes, makes a dry run. A dry_run left in saved or passed params must
     # not turn a live run into one that writes nothing.
     params["passed_data"].pop("dry_run", None)
+    # Request-specific: params saved from a shortened request must not shorten this one.
+    params["passed_data"].pop("first_time_step_effective_time", None)
+    params["passed_data"].pop("first_time_step_elapsed_import", None)
 
     # Capture defaults for power limits before association loop
     power_limit_defaults = {
@@ -3338,6 +3381,34 @@ async def treat_runtimeparams(
             now=request_now,
         )
         params["passed_data"]["forecast_start"] = forecast_dates[0]
+        effective = runtimeparams.get("first_time_step_effective_time")
+        elapsed_import = runtimeparams.get("first_time_step_elapsed_import")
+        if effective is not None or elapsed_import is not None:
+            if set_type != "naive-mpc-optim":
+                raise RuntimeParamError(
+                    "Shortened first timestep is only available for naive-mpc-optim"
+                )
+            if effective is None:
+                raise RuntimeParamError(
+                    "first_time_step_elapsed_import requires first_time_step_effective_time"
+                )
+            validate_first_step_effective_time(
+                effective,
+                forecast_dates[0],
+                pd.Timedelta(minutes=optimization_time_step),
+                request_now,
+            )
+            if (
+                saved_continual_publish
+                or params["retrieve_hass_conf"].get("continual_publish")
+                or runtimeparams.get("entity_save")
+                or runtimeparams.get("publish_prefix")
+            ):
+                raise RuntimeParamError(
+                    "Shortened first timestep does not yet support continual_publish, entity_save or publish_prefix"
+                )
+            params["passed_data"]["first_time_step_effective_time"] = effective
+            params["passed_data"]["first_time_step_elapsed_import"] = elapsed_import
 
         # Add runtime exclusive (not in config) parameters to params
         # regressor-model-fit
@@ -4565,6 +4636,74 @@ async def treat_runtimeparams(
                     final_num_def_loads,
                     logger,
                 )
+            # def_previous_power is an optional MPC reference, not the hard
+            # def_current_power pin. Keep its power and validity as per-call
+            # arrays so cache hits can update them without rebuilding the model.
+            # A missing value is unknown, never an assumed transition from zero.
+            previous_raw = runtime_source.get("def_previous_power")
+            valid_raw = runtime_source.get("def_previous_power_valid")
+
+            def _as_runtime_list(value, name):
+                if isinstance(value, str):
+                    try:
+                        value = orjson.loads(value)
+                    except Exception as err:
+                        raise RuntimeParamError(f"{name} must be a number or list") from err
+                if isinstance(value, list):
+                    return list(value)
+                if value is None:
+                    return []
+                return [value] * final_num_def_loads
+
+            previous_values = _as_runtime_list(previous_raw, "def_previous_power")
+            validity_values = _as_runtime_list(valid_raw, "def_previous_power_valid")
+            previous_power = [0.0] * final_num_def_loads
+            previous_valid = [False] * final_num_def_loads
+            if previous_raw is not None:
+                for k, value in enumerate(previous_values[:final_num_def_loads]):
+                    if value is None:
+                        continue
+                    if isinstance(value, bool):
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        )
+                    try:
+                        watts = float(value)
+                    except (TypeError, ValueError, OverflowError) as err:
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        ) from err
+                    if not np.isfinite(watts) or watts < 0 or watts > MAX_LOAD_NUMBER:
+                        raise RuntimeParamError(
+                            f"def_previous_power must contain watts from 0 to {MAX_LOAD_NUMBER:g}"
+                        )
+                    previous_power[k] = watts
+                    previous_valid[k] = True
+            if valid_raw is not None:
+                for k, value in enumerate(validity_values[:final_num_def_loads]):
+                    if value is None:
+                        valid = False
+                    elif isinstance(value, bool):
+                        valid = value
+                    elif isinstance(value, int | float) and value in (0, 1):
+                        valid = bool(value)
+                    elif isinstance(value, str) and value.strip().lower() in {
+                        "true",
+                        "false",
+                    }:
+                        valid = value.strip().lower() == "true"
+                    else:
+                        raise RuntimeParamError(
+                            "def_previous_power_valid must contain true or false"
+                        )
+                    if valid and (k >= len(previous_values) or previous_values[k] is None):
+                        raise RuntimeParamError(
+                            "def_previous_power_valid cannot be true without a corresponding "
+                            "def_previous_power value"
+                        )
+                    previous_valid[k] = valid
+            optim_conf["def_previous_power"] = previous_power
+            optim_conf["def_previous_power_valid"] = previous_valid
             params["optim_conf"] = optim_conf
             # The minimum on and off times of every load, now each has its entry
             _check_run_min_time_terms(
@@ -4773,6 +4912,22 @@ def _fig_to_html(fig: go.Figure, *, include_plotlyjs: bool = False) -> str:
         default_width="100%",
         config=PLOTLY_CONFIG,
     )
+
+
+def _step_hours_weights(df: pd.DataFrame, ui_meta: dict | None = None) -> float | pd.Series:
+    """Hours per row: the per-row durations of a shortened plan, else one inferred scalar."""
+    if "step_duration_seconds" in df.columns:
+        seconds = pd.to_numeric(df["step_duration_seconds"], errors="coerce")
+        if seconds.notna().all() and (seconds > 0).all():
+            return seconds / 3600.0
+    return _infer_timestep_hours(df.index, ui_meta)
+
+
+def _weighted_kwh(series: pd.Series, dt_h: float | pd.Series) -> float:
+    """Sum W over steps of dt_h hours, in kWh."""
+    if isinstance(dt_h, pd.Series):
+        return float((series.fillna(0.0) * dt_h).sum() / W_TO_KW)
+    return float(series.sum() * dt_h / W_TO_KW)
 
 
 def _infer_timestep_hours(index: pd.Index, ui_meta: dict | None = None) -> float:
@@ -5202,10 +5357,10 @@ def _build_battery_sources_figure(df: pd.DataFrame, ui_meta: dict | None = None)
         # Any residual above grid_export_w (e.g. inverter/conversion losses) stays with loads
         discharge_to_loads = (discharge_w - discharge_to_grid).clip(lower=0.0)
 
-    dt_h = _infer_timestep_hours(df.index, ui_meta)
+    dt_h = _step_hours_weights(df, ui_meta)
 
     def _kwh(series: pd.Series) -> float:
-        return float(series.sum() * dt_h / W_TO_KW)
+        return _weighted_kwh(series, dt_h)
 
     fig = go.Figure()
     fig.add_trace(
@@ -5262,17 +5417,17 @@ def _build_battery_sources_figure(df: pd.DataFrame, ui_meta: dict | None = None)
 
 
 def _append_positive_kwh(
-    labels: list[str], values: list[float], label: str, series: pd.Series, dt_h: float
+    labels: list[str], values: list[float], label: str, series: pd.Series, dt_h: float | pd.Series
 ) -> None:
     """Append rounded positive kWh energy total to label/value lists if > 1e-4 kWh."""
-    kwh = float(series.fillna(0.0).sum() * dt_h / W_TO_KW)
+    kwh = _weighted_kwh(series.fillna(0.0), dt_h)
     if kwh > 1e-4:
         labels.append(label)
         values.append(round(kwh, 3))
 
 
 def _collect_energy_supply_and_demand(
-    df: pd.DataFrame, dt_h: float, ui_meta: dict | None
+    df: pd.DataFrame, dt_h: float | pd.Series, ui_meta: dict | None
 ) -> tuple[list[str], list[float], list[str], list[float]]:
     """Aggregate energy supply and allocation kWh buckets from an optimization result DataFrame."""
     supply_labels: list[str] = []
@@ -5326,7 +5481,7 @@ def _collect_energy_supply_and_demand(
 
 def _build_energy_pie_figure(df: pd.DataFrame, ui_meta: dict | None = None) -> str | None:
     """Build side-by-side kWh supply vs demand donut charts."""
-    dt_h = _infer_timestep_hours(df.index, ui_meta)
+    dt_h = _step_hours_weights(df, ui_meta)
     present_core = [c for c in ("P_PV", "P_Load", "P_grid") if c in df.columns]
     if len(present_core) < 2:
         return None
@@ -5792,6 +5947,9 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
     # Keep unrounded float powers for analytical figures while rounding integer Watts for main display/table.
     df_num = df.copy()
     df_num[cols_else] = df_num[cols_else].round(3)
+    if "step_duration_seconds" in df_num.columns:
+        # Energy weights need the exact duration; only the displayed table is rounded.
+        df_num["step_duration_seconds"] = df["step_duration_seconds"]
     all_power_cols = [i for i in df.columns.to_list() if "P_" in i]
     df[all_power_cols] = df[all_power_cols].round().astype("Int64")
     df[cols_else] = df[cols_else].round(3)
@@ -7659,7 +7817,7 @@ async def build_config(
     defaults_path: str,
     config_path: str | None = None,
     legacy_config_path: str | None = None,
-) -> dict:
+) -> dict | bool:
     """
     Retrieve parameters from configuration files.
     priority order (low - high) = defaults_path, config_path legacy_config_path
@@ -7722,7 +7880,7 @@ async def build_legacy_config_params(
     emhass_conf: dict[str, pathlib.Path],
     legacy_config: dict[str, str],
     logger: logging.Logger,
-) -> dict[str, str]:
+) -> dict[str, str] | bool:
     """
     Build a config dictionary with legacy config_emhass.yaml file.
     Uses the associations file to convert parameter naming conventions (to config.json/config_defaults.json).
@@ -8654,6 +8812,13 @@ async def build_params(
     # Call function to check parameter lists that require the same length as deferrable loads
     # If not, set defaults it fill in gaps
     if params["optim_conf"].get("number_of_deferrable_loads", None) is not None:
+        # "2" or 2.0, as a hand-written config.json can hold it, is the whole number 2 for
+        # the arrays below and for every run after; a value that is not one is left as it is
+        params["optim_conf"].update(
+            bounded_value_forms(
+                {"number_of_deferrable_loads": params["optim_conf"]["number_of_deferrable_loads"]}
+            )
+        )
         num_def_loads = params["optim_conf"]["number_of_deferrable_loads"]
         # Looped over DEF_LOAD_ARRAY_PARAMS (name -> default) instead of one
         # call per array (#1040) - same defaults and call signature per entry.
@@ -8920,6 +9085,7 @@ DEF_LOAD_ARRAY_PARAMS: dict[str, bool | int | float] = {
     "set_deferrable_load_single_constant": False,
     "treat_deferrable_load_as_semi_cont": True,
     "set_deferrable_startup_penalty": 0.0,
+    "deferrable_power_change_cost": 0.0,
     "deferrable_load_max_cost": 0.0,
     "set_deferrable_max_startups": 0,
     "operating_hours_of_each_deferrable_load": 0,
@@ -8937,6 +9103,7 @@ DEF_LOAD_ARRAY_LEGACY_NAMES: dict[str, str] = {
     "set_deferrable_load_single_constant": "set_def_constant",
     "treat_deferrable_load_as_semi_cont": "treat_def_as_semi_cont",
     "set_deferrable_startup_penalty": "def_start_penalty",
+    "deferrable_power_change_cost": "deferrable_power_change_cost",
     "deferrable_load_max_cost": "deferrable_load_max_cost",
     "set_deferrable_max_startups": "set_deferrable_max_startups",
     "operating_hours_of_each_deferrable_load": "def_total_hours",
@@ -9159,6 +9326,7 @@ def _warn_if_runtime_def_array_too_short(
 BATT_ARRAY_PARAMS_PLANT_CONF: dict[str, bool | int | float] = {
     "battery_discharge_power_max": 1000,
     "battery_charge_power_max": 1000,
+    "battery_self_discharge_power": 0,
     "battery_discharge_efficiency": 0.95,
     "battery_charge_efficiency": 0.95,
     "battery_nominal_energy_capacity": 5000,
@@ -9260,6 +9428,9 @@ def validate_num_batteries(plant_conf: dict) -> int:
                 f"number_of_batteries must be at most {MAX_BATTERIES}, got {shown}"
             )
         if not value.is_integer():  # also false for -inf and nan
+            raise invalid
+        # a float rounds "2.0000000000000001" to 2: read a count in range by its decimal value
+        if value <= MAX_BATTERIES and _exact_whole(raw) is None:
             raise invalid
     if value < 1:
         raise invalid
@@ -11952,14 +12123,34 @@ def _is_finite(number: float) -> bool:
     return isinstance(number, int) or math.isfinite(number)
 
 
+def _exact_whole(value) -> int | None:
+    """``value`` as the whole number it is, or None. A text is read by its decimal
+    value, not through a float, which would round "2.0000000000000001" to 2: a
+    fraction, however small, is not whole. A number as it is: an int, or a float
+    with no fraction. A boolean is not a number here."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if _bound_number(value) is None:  # the texts a float reads: Decimal also takes "1__0"
+        return None
+    try:
+        exact = decimal.Decimal(value)
+    except decimal.InvalidOperation:
+        return None
+    # adjusted(): the size of the exponent, so no huge int is built for "1e999999999"
+    if exact.is_finite() and (not exact or exact.adjusted() <= 18):
+        if exact == exact.to_integral_value():
+            return int(exact)
+    return None
+
+
 def _whole_in(value, low, high) -> bool:
     """True when ``value`` is a whole number from ``low`` to ``high``."""
-    number = _bound_number(value)
-    return (
-        number is not None
-        and (isinstance(number, int) or number.is_integer())
-        and low <= number <= high
-    )
+    number = _exact_whole(value)
+    return number is not None and low <= number <= high
 
 
 def _number_in(value, low, high) -> bool:
@@ -12015,7 +12206,7 @@ def _bound_form(key: str, value):
         return int(_bound_number(value))
     number = _bound_number(value)
     if kind == "int":
-        return int(number)
+        return _exact_whole(value)
     return float(number)
 
 
@@ -12751,6 +12942,7 @@ _DEF_LOAD_NUMBER_ARRAYS: dict[str, tuple[bool, float]] = {
     "nominal_power_of_deferrable_loads": (False, 0),
     "minimum_power_of_deferrable_loads": (False, 0),
     "set_deferrable_startup_penalty": (False, -MAX_LOAD_NUMBER),
+    "deferrable_power_change_cost": (False, 0),
     "deferrable_load_max_cost": (False, -MAX_LOAD_NUMBER),
     "set_deferrable_max_startups": (True, -MAX_LOAD_NUMBER),
 }
@@ -12826,8 +13018,10 @@ def _load_number(entry, whole: bool, low: float = -MAX_LOAD_NUMBER):
         return None
     if isinstance(entry, int | float):
         number = entry
+    elif isinstance(entry, str):
+        number = _exact_whole(entry) if whole else _bound_number(entry)
     else:
-        number = _bound_number(entry) if isinstance(entry, str) else None
+        number = None
     if number is None or not _is_finite(number) or not low <= number <= MAX_LOAD_NUMBER:
         return None
     if whole and not isinstance(number, int):
@@ -12890,6 +13084,19 @@ def read_request_load_numbers(
         ):
             continue
         values = optim_conf.get(name)
+        # The new soft preference has a natural zero default. Treat a
+        # stringified null like an omitted value, matching the resilience
+        # contract for nullable per-load runtime arrays.
+        if name == "deferrable_power_change_cost" and isinstance(values, str):
+            if values.strip().lower() == "null":
+                optim_conf[name] = 0.0
+                continue
+        if name == "deferrable_power_change_cost" and isinstance(values, list):
+            values = [
+                None if isinstance(value, str) and value.strip().lower() == "null" else value
+                for value in values
+            ]
+            optim_conf[name] = values
         if values is None or (
             not isinstance(values, list) and name != "minimum_power_of_deferrable_loads"
         ):
@@ -12939,15 +13146,9 @@ def stored_load_number_faults(config: dict, unchanged: dict | None) -> tuple[lis
     """
     faults: list[str] = []
     forms: dict = {}
-    number = _bound_number(config.get("number_of_deferrable_loads"))
-    loads = (
-        int(number)
-        if number is not None
-        and _is_finite(number)
-        and float(number).is_integer()
-        and 0 <= number <= MAX_DEFERRABLE_LOADS
-        else None
-    )
+    loads = _exact_whole(config.get("number_of_deferrable_loads"))
+    if loads is not None and not 0 <= loads <= MAX_DEFERRABLE_LOADS:
+        loads = None
     for name in _DEF_LOAD_NUMBER_ARRAYS:
         values = config.get(name)
         if values is None:
@@ -13945,6 +14146,11 @@ def validate_num_inverters(conf: dict) -> int:
     invalid = InverterConfigError(f"number_of_inverters must be a positive integer, got {raw!r}")
     if isinstance(raw, bool) or not isinstance(raw, int | float | str):
         raise invalid
+    if isinstance(raw, str):  # by its decimal value: a float rounds "2.0000000000000001" to 2
+        value = _exact_whole(raw)
+        if value is None or value < 1:
+            raise invalid
+        return value
     try:
         value = float(raw)
     except (ValueError, OverflowError):  # OverflowError: an int too large for a float
@@ -14045,12 +14251,13 @@ def _inverter_index_values(conf: dict, key: str, num_inverters: int) -> list[int
         label = f"{key}[{position}]"
         number = element
         if isinstance(element, str):
-            try:
-                number = float(element)
-            except ValueError:
-                raise InverterConfigError(
-                    f"{label} must be an inverter number, got {element!r}"
-                ) from None
+            number = _exact_whole(element)
+            if number is None:
+                # a number that is not whole is told apart from text that is no number
+                fault = (
+                    "a whole number" if _bound_number(element) is not None else "an inverter number"
+                )
+                raise InverterConfigError(f"{label} must be {fault}, got {element!r}")
         if isinstance(number, bool) or not isinstance(number, int | float):
             raise InverterConfigError(f"{label} must be an inverter number, got {element!r}")
         if isinstance(number, float) and not number.is_integer():

@@ -1269,7 +1269,7 @@ class Forecast:
                             total_data = total_data + data_tmp
                         roof_series.append(data_tmp["yhat"])
                         break
-                    except (aiohttp.ClientResponseError, aiohttp.ContentTypeError) as exc:
+                    except aiohttp.ClientResponseError as exc:  # ContentTypeError is one
                         self.logger.error(
                             "Solcast returned a non-retryable response (HTTP %s)",
                             getattr(exc, "status", "?"),
@@ -1483,7 +1483,7 @@ class Forecast:
                             data_tmp = self._resample_solar_forecast(data_tmp)
                         array_data = data_tmp
                         break
-                    except (aiohttp.ClientResponseError, aiohttp.ContentTypeError) as exc:
+                    except aiohttp.ClientResponseError as exc:  # ContentTypeError is one
                         self.logger.error(
                             "forecast.solar returned a non-retryable response (HTTP %s)",
                             getattr(exc, "status", "?"),
@@ -4044,6 +4044,9 @@ class Forecast:
             )
         except state_files.UntrustedPickle as exc:
             self.logger.error("%s. Run forecast-model-fit to fit it again", exc)
+            return False
+        except (ImportError, AttributeError) as exc:
+            self.logger.error(MLForecaster.OTHER_VERSION_TEXT, filename, exc)
             return False
 
     @staticmethod

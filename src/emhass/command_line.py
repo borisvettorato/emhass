@@ -4431,6 +4431,26 @@ async def _run_rc_model_refit(
     dt_h = _infer_timestep_hours(df_raw.index)
     segment_len = max(1, round(24.0 / dt_h))  # ~24h segments, matching the original fit
 
+    # Same cumulative-meter auto-detect-and-difference treatment
+    # refit_arx_model's own df_raw already gets (utils.resolve_incremental_series
+    # - electric_power as a rate since a cumulative electricity meter is
+    # conventionally kWh, gas_consumption as a plain per-interval delta) -
+    # this path built df_raw by the same rh.df_final.rename(columns=sensor_map)
+    # route but never applied it, silently fitting a raw ever-increasing
+    # gas-meter reading as if it were already a small per-interval delta
+    # whenever heatpump_gas_meter_sensor is configured. A column EMHASS
+    # itself resolves to a real rate already (unlikely for gas, common for
+    # electric_power) is left unchanged - the auto-detection is a no-op
+    # there, not a second conversion.
+    if "electric_power" in df_raw.columns:
+        df_raw["electric_power"] = utils.resolve_incremental_series(
+            df_raw["electric_power"], "electric_power", logger, rate_dt_hours=dt_h
+        )
+    if "gas_consumption" in df_raw.columns:
+        df_raw["gas_consumption"] = utils.resolve_incremental_series(
+            df_raw["gas_consumption"], "gas_consumption", logger
+        )
+
     # facade_azimuth_deg/facade_tilt_deg (and facade2/facade3's own pairs -
     # optional extra orientation slots, e.g. a dakraam or a secondary
     # window facing a different way than the primary facade) always stay

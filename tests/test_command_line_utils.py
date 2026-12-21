@@ -3101,7 +3101,7 @@ class TestSchemaVersion(unittest.IsolatedAsyncioTestCase):
     def test_constant_value(self):
         from emhass.command_line import EMHASS_SCHEMA_VERSION
 
-        self.assertEqual(EMHASS_SCHEMA_VERSION, "1.1")
+        self.assertEqual(EMHASS_SCHEMA_VERSION, "1.2")
 
     async def test_publish_data_attaches_schema_version_on_saved_entities_path(self):
         from emhass.command_line import EMHASS_SCHEMA_VERSION
@@ -3139,6 +3139,66 @@ class TestPublishInfeasibleGuard(unittest.IsolatedAsyncioTestCase):
         ):
             result = await publish_data({}, logger, opt_res_latest=infeasible_res)
         self.assertIsNone(result)
+
+    async def test_shortened_plan_not_published_outside_effective_horizon(self):
+        idx = pd.date_range("2026-02-01T12:00:00Z", periods=2, freq="5min")
+        plan = pd.DataFrame(
+            {
+                "P_Load": [500, 600],
+                "step_duration_seconds": [240, 300],
+                "step_effective_start": [idx[0] + pd.Timedelta(minutes=1), idx[1]],
+            },
+            index=idx,
+        )
+        for now in (idx[0] - pd.Timedelta(seconds=1), idx[-1] + pd.Timedelta(minutes=5)):
+            with (
+                patch("emhass.command_line._get_params", return_value={"passed_data": {}}),
+                patch("emhass.utils._get_now", return_value=now),
+            ):
+                self.assertIsNone(await publish_data({}, logger, opt_res_latest=plan))
+
+    async def test_shortened_plan_publishes_the_running_interval(self):
+        """Row 0 is publishable ahead of its 60 s effective start, and "nearest"
+        rounding never moves on to row 1 before the native boundary."""
+        idx = pd.date_range("2026-02-01T12:00:00Z", periods=5, freq="30min")
+        plan = pd.DataFrame(
+            {"P_Load": 500.0, "step_duration_seconds": [1740.0] + [1800.0] * 4}, index=idx
+        )
+        idd = {"retrieve_hass_conf": {"method_ts_round": "nearest"}}
+        for seconds, row in ((40, 0), (90, 0), (1700, 0), (1800, 1)):
+            with (
+                patch("emhass.utils._get_now", return_value=idx[0] + pd.Timedelta(seconds=seconds)),
+                patch("emhass.command_line._get_params", return_value={"passed_data": {}}),
+                patch(
+                    "emhass.command_line._forecast_and_setpoint_posts", side_effect=LookupError
+                ) as first,
+                self.assertRaises(LookupError),
+            ):
+                await publish_data(idd, logger, opt_res_latest=plan)
+            self.assertEqual(first.call_args.args[0].idx, row)
+
+    async def test_shortened_plan_publishes_across_a_spring_forward(self):
+        """Europe/Paris skips 02:00-03:00 on 2026-03-29: the rows stay 30 elapsed
+        minutes apart and the running one is selected by instant."""
+        idx = pd.date_range("2026-03-29T00:30:00Z", periods=3, freq="30min").tz_convert(
+            "Europe/Paris"
+        )
+        self.assertEqual([t.hour for t in idx], [1, 3, 3])
+        plan = pd.DataFrame(
+            {"P_Load": 500.0, "step_duration_seconds": [1740.0, 1800.0, 1800.0]}, index=idx
+        )
+        for seconds, row in ((1799, 0), (1800, 1), (3600, 2)):
+            now = idx[0] + pd.Timedelta(seconds=seconds)
+            with (
+                patch("emhass.utils._get_now", return_value=now.tz_convert("UTC")),
+                patch("emhass.command_line._get_params", return_value={"passed_data": {}}),
+                patch(
+                    "emhass.command_line._forecast_and_setpoint_posts", side_effect=LookupError
+                ) as first,
+                self.assertRaises(LookupError),
+            ):
+                await publish_data({"retrieve_hass_conf": {}}, logger, opt_res_latest=plan)
+            self.assertEqual(first.call_args.args[0].idx, row)
 
 
 class TestOptimizationCache(unittest.TestCase):
@@ -3630,6 +3690,31 @@ class TestOptimizationCache(unittest.TestCase):
         )
 
         self.assertNotEqual(key1, key2)
+
+    def test_power_change_weight_is_structural_but_previous_reference_is_runtime(self):
+        """Issue #1195: weights rebuild the objective; MPC references update its Parameters."""
+        base = copy.deepcopy(self.optim_conf)
+        base["deferrable_power_change_cost"] = [0.0, 0.0]
+        key = OptimizationCache._compute_cache_key(
+            base, self.plant_conf, self.costfun, self.retrieve_hass_conf
+        )
+        changed_weight = copy.deepcopy(base)
+        changed_weight["deferrable_power_change_cost"] = [0.1, 0.0]
+        self.assertNotEqual(
+            key,
+            OptimizationCache._compute_cache_key(
+                changed_weight, self.plant_conf, self.costfun, self.retrieve_hass_conf
+            ),
+        )
+        changed_reference = copy.deepcopy(base)
+        changed_reference["def_previous_power"] = [1500.0, 0.0]
+        changed_reference["def_previous_power_valid"] = [True, False]
+        self.assertEqual(
+            key,
+            OptimizationCache._compute_cache_key(
+                changed_reference, self.plant_conf, self.costfun, self.retrieve_hass_conf
+            ),
+        )
 
     def test_cache_key_different_for_capacity_charge_interval_timesteps(self):
         """Issue #540: capacity_charge_interval_timesteps is structural (it

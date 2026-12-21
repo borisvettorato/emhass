@@ -30,6 +30,10 @@ The minimum number of `historic_days_to_retrieve` is hard coded to 9 by default.
 
 - `sklearn_model`: the `scikit-learn` model that will be used. These options are possible: `LinearRegression`, `RidgeRegression`, `LassoRegression`, `ElasticNet`, `KNeighborsRegressor`, `DecisionTreeRegressor`, `SVR`, `RandomForestRegressor`, `ExtraTreesRegressor`, `GradientBoostingRegressor`, `AdaBoostRegressor`, `MLPRegressor`.
 
+```{note}
+`LinearRegression` is a good first choice. In a day-ahead test on the year of load data that ships with EMHASS (`data/long_train_data.pkl`, 60 days of history) none of these models was more accurate, it fits in a fraction of a second and it has nothing to tune.
+```
+
 - `num_lags`: the number of auto-regression lags to consider. A good starting point is to fix this at one day. For example, if your time step is 30 minutes, then fix this to 48, if the time step is 1 hour fix this to 24 and so on.
 
 - `split_date_delta`: the delta from now to `split_date_delta` that will be used as the test period to evaluate the model.
@@ -107,7 +111,7 @@ All four metrics are also printed to the log at INFO level after the backtest co
 
 ## Adding weather covariates
 
-By default the forecaster only uses calendar features derived from the timestamps (hour, day of week, month, etc.). For loads that are weather-dependent — a heat pump being the canonical example — you can additionally feed the model selected weather columns as *exogenous* inputs. Because the weather forecast is known over the optimization horizon, these are valid "future known covariates" for the recursive model, exactly like the calendar features.
+By default the forecaster only uses calendar features derived from the timestamps (time of the day and day of the week). For loads that are weather-dependent — a heat pump being the canonical example — you can additionally feed the model selected weather columns as *exogenous* inputs. Because the weather forecast is known over the optimization horizon, these are valid "future known covariates" for the recursive model, exactly like the calendar features.
 
 This is opt-in and backward-compatible: leave `mlforecaster_weather_features` empty (the default) and the model behaves exactly as before.
 
@@ -223,6 +227,8 @@ The history must be consecutive optimization steps of completed buckets, ending 
 
 A fit saves the model as `<model_type>_mlf.pkl` in the folder where EMHASS keeps its files (the data folder, or the private folder `/data` when the data folder is somewhere else, such as `/share/emhass`). `model_type` is a plain name: up to 128 characters (and 200 bytes in UTF-8), starting with a letter (any script), a digit or `_`, without `..`, without a space at the end, and without control, format or separator characters or any of these: `<`, `>`, `&`, `"`, `'`, a backtick, `/`, `\`, `:`, `*`, `?`, `|`. A value sent at run time, or a new value saved on the configuration page, is refused otherwise; a value already in `config.json` keeps working, with a warning in the log (saving it back unchanged is accepted). In every layout, a model fitted by this version is signed with the install's key (`data_signing.key`, in the private folder: the data folder itself when `data_path` is `/data` or not moved): it loads only on the install that made it, and only while that key is kept. After the key is lost (a container re-created without its volume) or on another install, fit the model again. A model saved by an older EMHASS has no signature: in the default layout it still loads; with the data folder somewhere else it is no longer used: fit it again once after upgrading; the start-up log lists it. See [Change data_path](mlregressor.md#change-data-path).
 
+A saved model may not load after an EMHASS update that brings a newer `skforecast`, because `skforecast` changes the internals of its forecasters between versions. The actions that need the model (`forecast-model-predict`, `forecast-model-tune` and an optimization with `load_forecast_method: mlforecaster`) then log `<model_type>_mlf.pkl was saved with another version of skforecast and cannot be loaded` and end without a forecast. Run `forecast-model-fit` again, and `forecast-model-tune` if the model was tuned.
+
 ## The tuning method with Bayesian hyperparameter optimization
 
 With a previously fitted model, you can use the `forecast-model-tune` endpoint to tune its hyperparameters. This will be using Bayesian optimization with a wrapper of `optuna` in the `skforecast` module.
@@ -270,11 +276,13 @@ When the model is used inside an optimization run (`load_forecast_method: mlfore
 This machine learning forecast class is based on the `skforecast` module. 
 We use the recursive autoregressive forecaster with added features. 
 
-I will borrow this image from the `skforecast` [documentation](https://skforecast.org/0.11.0/user_guides/autoregresive-forecaster) that helps us understand the working principles of this type of model. 
+I will borrow this image from the `skforecast` [documentation](https://skforecast.org/latest/user_guides/autoregressive-forecaster.html) that helps us understand the working principles of this type of model. 
 
-![](https://skforecast.org/0.11.0/img/diagram-recursive-mutistep-forecasting.png) 
+![](https://raw.githubusercontent.com/skforecast/skforecast/v0.19.1/docs/img/diagram-recursive-mutistep-forecasting.png) 
 
-With this type of model what we do in EMHASS is to create new features based on the timestamps of the data retrieved from Home Assistant. We create new features based on the day, the hour of the day, the day of the week, and the month of the year, among others. 
+With this type of model what we do in EMHASS is to create new features based on the timestamps of the data retrieved from Home Assistant. We create the time of the day and the day of the week as sine and cosine pairs, so that 23:30 and 00:00 (or Sunday and Monday) are neighbours for the model, plus a weekend flag. For `KNeighborsRegressor`, `SVR` and `MLPRegressor` the load, its lags and these features are also standardized, because these models need all their inputs on the same scale.
+
+A model saved by an earlier version, fitted with the integer date features (year, month, day, hour...), keeps working as it is. Fit it again to get the new features.
 
 What is interesting is that these added features are based on the timestamps, they are always known in advance and useful for generating forecasts. These are the so-called future known covariates.
 

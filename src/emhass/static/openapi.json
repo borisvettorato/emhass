@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "EMHASS API",
-    "version": "1.1",
+    "version": "1.2",
     "description": "Machine-readable contract for the EMHASS JSON API. `default` values are sourced from param_definitions.json (the maintainer-declared source of truth); runtime currently loads config_defaults.json, which is kept aligned but not enforced in code.\n\nAuthentication: every operation except `/healthz` needs `Authorization: Bearer <token>`, where the token is `EMHASS_API_TOKEN` or `emhass_api_token` (options.json, secrets file), or the token EMHASS generated into `<data folder>/emhass_api_token` when none is configured. With no usable token the server answers 503. Home Assistant add-on users reach the web UI through ingress, which needs no token. The participant API (`/participant/v1/...`, opt-in) is the exception: it takes the `participant_token` secret as its bearer token instead (participantToken), never the API token, and is not served through ingress. See docs/api_authentication.md."
   },
   "security": [
@@ -2004,6 +2004,18 @@
             "title": "Set deferrable startup penalty",
             "description": "For penalty P, each time the deferrable load turns on will incur an additional cost of nominal_power (kW) * cost_of_electricity * time step at that time"
           },
+          "deferrable_power_change_cost": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "default": 0.0,
+              "minimum": 0,
+              "maximum": 1000000000000000
+            },
+            "title": "Deferrable power-change cost",
+            "x-unit": "¤/kW",
+            "description": "Optional soft preference for smoother power setpoints on ordinary modulating electric loads. Each kW of absolute setpoint change costs this many currency units, including changes between adjacent optimization steps; zero disables it. Semi-continuous, single-constant, sequence, thermal and non-electric loads are unaffected. This does not limit ramps or change required energy, and it does not assume a change to zero after the forecast horizon. (unit: ¤/kW)"
+          },
           "deferrable_load_max_cost": {
             "type": "array",
             "items": {
@@ -2381,6 +2393,23 @@
             "title": "Max battery charge power",
             "x-unit": "W",
             "description": "The maximum charge power in Watts. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries. (unit: W)"
+          },
+          "battery_self_discharge_power": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "default": 0
+                }
+              }
+            ],
+            "title": "Battery self-discharge power",
+            "x-unit": "W",
+            "description": "Constant battery-side DC power lost to self-discharge in Watts. Defaults to 0 (disabled). The optimizer accounts for this drain in the battery state of charge, stops drawing when stored energy reaches 0 Wh, and recharges to respect the minimum state of charge when it can. With number_of_batteries > 1, accepts a scalar (broadcast to every battery) or a list of exactly number_of_batteries entries. (unit: W)"
           },
           "battery_charge_power_derating": {
             "type": "array",
@@ -4032,7 +4061,25 @@
               "null"
             ],
             "items": {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "step_duration_seconds": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "step_effective_start": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "dependentRequired": {
+                "step_duration_seconds": [
+                  "step_effective_start"
+                ],
+                "step_effective_start": [
+                  "step_duration_seconds"
+                ]
+              }
             },
             "description": "Per-timestep optimization records (one object per timestep; columns per docs/plan_output_schema.md, plus a 'timestamp' field). Each record's 'timestamp' is an ISO 8601 UTC instant (Z suffix), the same instant the CSV export and HA publish use, not the configured local timezone — align consumers on UTC, like generated_at. Null when status='no-run'."
           }
@@ -4135,7 +4182,25 @@
               "null"
             ],
             "items": {
-              "type": "object"
+              "type": "object",
+              "properties": {
+                "step_duration_seconds": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "step_effective_start": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              },
+              "dependentRequired": {
+                "step_duration_seconds": [
+                  "step_effective_start"
+                ],
+                "step_effective_start": [
+                  "step_duration_seconds"
+                ]
+              }
             },
             "description": "Per-timestep records, the same as /api/v1/plan's plan, with each record's optim_status. Returned whatever the status, so a caller can see what an infeasible what-if gave. Null when status is not-run."
           },

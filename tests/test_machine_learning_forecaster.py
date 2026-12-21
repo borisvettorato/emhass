@@ -1,12 +1,19 @@
+import asyncio
+import logging
 import pathlib
+import types
 import unittest
 
 import numpy as np
 import orjson
 import pandas as pd
+import pytest
+from skforecast.recursive import ForecasterRecursive
 from sklearn.neighbors import KNeighborsRegressor
+from sklearn.preprocessing import StandardScaler
 
-from emhass import utils
+from emhass import command_line, state_files, utils
+from emhass.forecast import Forecast
 from emhass.machine_learning_forecaster import MLForecaster
 
 # The root folder
@@ -422,13 +429,117 @@ class TestMLForecasterAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mlf.weather_features, [])
 
     async def test_fit_exog_columns_unchanged_without_weather(self):
-        """Without weather features, the fit exog columns must be exactly the date features."""
+        """Without weather features, the fit exog columns must be exactly the time features."""
         mlf = self._get_standard_mlf()
         await self._fit_standard_mlf(mlf)
-        date_only = utils.add_date_features(pd.DataFrame(index=self.data.index))
+        time_only = MLForecaster.add_time_features(pd.DataFrame(index=self.data.index))
         # data_exo also carries the target column; drop it before comparing the exog set.
         exog_cols = [c for c in mlf.data_exo.columns if c != mlf.var_model]
-        self.assertEqual(sorted(exog_cols), sorted(date_only.columns))
+        self.assertEqual(sorted(exog_cols), sorted(time_only.columns))
+
+    # --- Periodic time features and scaling -----------------------------------------------
+
+    def test_add_time_features_are_continuous_across_midnight_and_the_week(self):
+        """23:30 and 00:00 are neighbours, and so are Sunday and Monday."""
+        # 2025-03-16 is a Sunday
+        idx = pd.DatetimeIndex(
+            ["2025-03-16 12:00", "2025-03-16 23:30", "2025-03-17 00:00", "2025-03-17 12:00"]
+        )
+        data = pd.DataFrame({"load": 1.0}, index=idx)
+        features = MLForecaster.add_time_features(data)
+        self.assertEqual(list(data.columns), ["load"])  # the input is not modified
+        self.assertEqual(
+            list(features.columns),
+            [
+                "load",
+                "hour_sin",
+                "hour_cos",
+                "half_day_sin",
+                "half_day_cos",
+                "day_of_week_sin",
+                "day_of_week_cos",
+                "weekend",
+            ],
+        )
+        hour = features[["hour_sin", "hour_cos"]].to_numpy()
+        one_step = 2 * np.sin(np.pi * 0.5 / 24)  # distance between two times 30 min apart
+        self.assertAlmostEqual(np.linalg.norm(hour[1] - hour[2]), one_step)
+        self.assertAlmostEqual(np.linalg.norm(hour[0] - hour[2]), 2.0)  # noon and midnight
+        np.testing.assert_allclose(hour[0], hour[3], atol=1e-12)  # same time, another day
+        week = features[["day_of_week_sin", "day_of_week_cos"]].to_numpy()
+        one_day = 2 * np.sin(np.pi / 7)
+        self.assertAlmostEqual(np.linalg.norm(week[1] - week[2]), one_day)
+        self.assertEqual(features["weekend"].tolist(), [1.0, 1.0, 0.0, 0.0])
+
+    async def test_fit_scales_only_the_models_that_need_it(self):
+        """KNN, SVR and MLP get the load, its lags and the features standardized."""
+        for model, scaled in [
+            ("KNeighborsRegressor", True),
+            ("SVR", True),
+            ("MLPRegressor", True),
+            ("InvalidModel", True),  # falls back to KNeighborsRegressor
+            ("LinearRegression", False),
+            ("LassoRegression", False),
+            ("ElasticNet", False),
+            ("RandomForestRegressor", False),
+        ]:
+            with self.subTest(model=model):
+                mlf = MLForecaster(
+                    self.data,
+                    "load_forecast",
+                    self.runtimeparams["var_model"],
+                    model,
+                    48,
+                    emhass_conf,
+                    logger,
+                )
+                await self._fit_standard_mlf(mlf)
+                if scaled:
+                    self.assertIsInstance(mlf.forecaster.transformer_y, StandardScaler)
+                    self.assertIsInstance(mlf.forecaster.transformer_exog, StandardScaler)
+                else:
+                    self.assertIsNone(mlf.forecaster.transformer_y)
+                    self.assertIsNone(mlf.forecaster.transformer_exog)
+                pred = await mlf.predict(data_last_window=self.data)
+                # The forecast is in W (the test load is 500 to 1500 W), whatever the
+                # model works with internally
+                self.assertTrue(500 < pred.mean() < 1500)
+
+    async def test_knn_features_are_on_the_same_scale(self):
+        """No feature decides the nearest neighbours only because its values are larger."""
+        mlf = self._get_standard_mlf()
+        await self._fit_standard_mlf(mlf)
+        x_train, _ = mlf.forecaster.create_train_X_y(
+            y=mlf.data_train[mlf.var_model], exog=mlf.data_train.drop(mlf.var_model, axis=1)
+        )
+        np.testing.assert_allclose(x_train.std(ddof=0), 1.0, rtol=0.05)
+
+    async def test_predict_model_saved_with_integer_date_features(self):
+        """A model saved before the periodic time features existed still predicts."""
+        mlf = self._get_standard_mlf()
+        await self._fit_standard_mlf(mlf)
+        # What such a model holds: fitted with the integer date features, and no flag
+        old_exog = utils.add_date_features(pd.DataFrame(index=mlf.data_train.index))
+        mlf.forecaster = ForecasterRecursive(estimator=KNeighborsRegressor(), lags=48)
+        mlf.forecaster.fit(y=mlf.data_train[mlf.var_model], exog=old_exog)
+        del mlf.periodic_time_features
+        pred = await mlf.predict(data_last_window=self.data)
+        self.assertEqual(len(pred), 48)
+        self.assertFalse(pred.isna().any())
+
+    async def test_failed_fit_keeps_model_saved_with_integer_date_features_usable(self):
+        """A fit that fails before replacing the model leaves the old one able to predict."""
+        mlf = self._get_standard_mlf()
+        await self._fit_standard_mlf(mlf)
+        old_exog = utils.add_date_features(pd.DataFrame(index=mlf.data_train.index))
+        mlf.forecaster = ForecasterRecursive(estimator=KNeighborsRegressor(), lags=48)
+        mlf.forecaster.fit(y=mlf.data_train[mlf.var_model], exog=old_exog)
+        del mlf.periodic_time_features
+        with self.assertRaises(ValueError):
+            await mlf.fit(split_date_delta="not-a-duration")
+        pred = await mlf.predict(data_last_window=self.data)
+        self.assertEqual(len(pred), 48)
+        self.assertFalse(pred.isna().any())
 
     async def test_fit_includes_weather_exog_columns(self):
         """With weather features the fit exog must include the configured weather columns."""
@@ -534,6 +645,67 @@ class TestMLForecasterAsync(unittest.IsolatedAsyncioTestCase):
         await mlf.fit(split_date_delta="48h", perform_backtest=False)
         df_pred_optim = await mlf.tune(debug=True, split_date_delta="48h")
         self.assertIsInstance(df_pred_optim, pd.DataFrame)
+
+
+# A saved model that the installed skforecast cannot load. A pickle names the modules of
+# its classes, so a model fitted before an upgrade of skforecast that moved them (0.14,
+# 0.23) fails to unpickle: the action logs what to do and ends, as for a missing model.
+
+OTHER_SKFORECAST_PICKLES = [
+    pytest.param(b"cskforecast.preprocessing.preprocessing\nQuantileBinner\n.", id="moved_module"),
+    pytest.param(b"cskforecast.recursive\nForecasterAutoreg\n.", id="removed_class"),
+]
+
+
+def _input_with_a_model_of_another_skforecast(tmp_path, payload: bytes) -> dict:
+    """house_mlf.pkl, signed by this EMHASS, with a pickle that names something the
+    installed skforecast does not have."""
+    conf = {"data_path": tmp_path, "private_path": tmp_path}
+    tag = state_files._tag(state_files.signing_key(conf), state_files.KIND_MLFORECASTER, payload)
+    (tmp_path / "house_mlf.pkl").write_bytes(payload + state_files._TRAILER_MAGIC + tag)
+    return {
+        "params": {"passed_data": {"model_type": "house"}},
+        "emhass_conf": conf,
+        "df_input_data": pd.DataFrame(),
+    }
+
+
+def _assert_refit_was_asked(caplog):
+    assert "house_mlf.pkl was saved with another version of skforecast" in caplog.text
+    assert "Run forecast-model-fit to fit it again" in caplog.text
+
+
+@pytest.mark.parametrize("payload", OTHER_SKFORECAST_PICKLES)
+def test_predict_with_a_model_of_another_skforecast_asks_for_a_refit(tmp_path, caplog, payload):
+    inp = _input_with_a_model_of_another_skforecast(tmp_path, payload)
+    log = logging.getLogger("mlf_other_skforecast_test")
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(command_line.forecast_model_predict(inp, log)) is None
+    _assert_refit_was_asked(caplog)
+
+
+@pytest.mark.parametrize("payload", OTHER_SKFORECAST_PICKLES)
+def test_tune_with_a_model_of_another_skforecast_asks_for_a_refit(tmp_path, caplog, payload):
+    inp = _input_with_a_model_of_another_skforecast(tmp_path, payload)
+    log = logging.getLogger("mlf_other_skforecast_test")
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(command_line.forecast_model_tune(inp, log)) == (None, None)
+    _assert_refit_was_asked(caplog)
+
+
+@pytest.mark.parametrize("payload", OTHER_SKFORECAST_PICKLES)
+def test_the_load_forecast_with_a_model_of_another_skforecast_asks_for_a_refit(
+    tmp_path, caplog, payload
+):
+    inp = _input_with_a_model_of_another_skforecast(tmp_path, payload)
+    fake = types.SimpleNamespace(
+        emhass_conf=inp["emhass_conf"],
+        logger=logging.getLogger("mlf_other_skforecast_test"),
+        params=inp["params"],
+    )
+    with caplog.at_level(logging.ERROR):
+        assert asyncio.run(Forecast._load_mlf_model(fake, None, False)) is False
+    _assert_refit_was_asked(caplog)
 
 
 if __name__ == "__main__":

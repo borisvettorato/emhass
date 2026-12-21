@@ -39,6 +39,7 @@ _KNOWN_TYPE_MISMATCHES = frozenset(
         "load_peak_hour_periods",  # declared array.time, default is dict
         "battery_discharge_power_max",
         "battery_charge_power_max",
+        "battery_self_discharge_power",
         "battery_discharge_efficiency",
         "battery_charge_efficiency",
         "battery_nominal_energy_capacity",
@@ -591,6 +592,7 @@ def test_save_configuration_object_type_null_representations(js_src):
         "  return { status: 200, json: async function() { return {}; } };\n"
         "};\n"
         "function showChangeStatus() {}\n"
+        "async function loadServerChanges() {}\n"
         "var REQUEST_TIMEOUT_MS = 30000;\n"
         "function errorAlert(msg) { throw new Error('errorAlert: ' + msg); }\n\n"
         + save_fn_src
@@ -725,6 +727,7 @@ def test_save_configuration_object_type_invalid_json_shows_error(js_src):
         "  return { status: 200, json: async function() { return {}; } };\n"
         "};\n"
         "function showChangeStatus() {}\n"
+        "async function loadServerChanges() {}\n"
         "function errorAlert(msg) { errorAlertMsg = msg; }\n\n" + save_fn_src + "\n\n"
         "(async () => {\n"
         "  const paramDefs = {\n"

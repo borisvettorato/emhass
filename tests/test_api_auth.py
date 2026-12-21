@@ -819,6 +819,25 @@ class TestFailClosed(AuthTestBase):
         path = self.write_secrets(f'base: &base {{emhass_api_token: "{TOKEN}"}}\n<<: *base\n')
         self.assertEqual(api_auth.read_api_token(path, None, {}), TOKEN)
 
+    def test_cyclic_merge_keys_fail_closed(self):
+        for text in (
+            'r: &a\n  emhass_api_token: ""\n  <<: {<<: *a}\n<<: *a\n',
+            'r: &a\n  <<: [{<<: *a}, {emhass_api_token: ""}]\n<<: *a\n',
+            'r: &a\n  <<: [{emhass_api_token: ""}, {<<: *a}]\n<<: *a\n',
+        ):
+            with self.subTest(text=text):
+                path = self.write_secrets(text)
+                with self.assertRaises(api_auth.ApiTokenError):
+                    api_auth.read_api_token(path, None, {})
+
+    def test_merge_key_count_ignores_alias_order(self):
+        real = 'real: &real {emhass_api_token: "secret-value-0123456"}\n'
+        empty = 'empty: &empty {emhass_api_token: ""}\n'
+        for merge in ("<<: [*real, *empty]\n", "<<: [*empty, *real]\n"):
+            with self.subTest(merge=merge):
+                count = api_auth._top_level_key_count(real + empty + merge, api_auth.SETTING_NAME)
+                self.assertEqual(count, 2)
+
     def test_value_that_cannot_be_converted_is_not_quoted(self):
         for tag in ("!!bool", "!!int", "!!float"):
             with self.subTest(tag=tag):
@@ -947,20 +966,16 @@ class TestWebServerWiring(AuthTestBase):
             self.dir / "legacy.yaml",
             self.dir,
         )
-        original_secrets = web_server.params_secrets
-        web_server.params_secrets = {}
-        try:
-            with (
-                patch.object(web_server, "_setup_paths", AsyncMock(return_value=paths)),
-                patch.object(
-                    web_server, "_setup_secrets", AsyncMock(side_effect=RuntimeError("HA down"))
-                ),
-                self.assertLogs(web_server.app.logger, level="WARNING") as logs,
-            ):
-                with self.assertRaises(RuntimeError):
-                    await web_server.initialize()
-        finally:
-            web_server.params_secrets = original_secrets
+        with (
+            patch.object(web_server, "params_secrets", {}),
+            patch.object(web_server, "_setup_paths", AsyncMock(return_value=paths)),
+            patch.object(
+                web_server, "_setup_secrets", AsyncMock(side_effect=RuntimeError("HA down"))
+            ),
+            self.assertLogs(web_server.app.logger, level="WARNING") as logs,
+        ):
+            with self.assertRaises(RuntimeError):
+                await web_server.initialize()
         self.assertTrue(any("no emhass_api_token is available" in line for line in logs.output))
 
     async def test_before_serving_keeps_the_token_loaded_at_import(self):

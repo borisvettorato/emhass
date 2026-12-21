@@ -3700,10 +3700,12 @@ class RetrieveHass:
 
     def _build_influx_query(self, sensor: str, start_time, end_time) -> str:
         """Build InfluxQL query for sensor data retrieval (legacy method)."""
-        # Convert sensor name: sensor.sec_pac_solar -> sec_pac_solar
-        entity_id = (
-            sensor.replace(sensor_prefix, "") if sensor.startswith(sensor_prefix) else sensor
-        )
+        # Convert entity id: sensor.sec_pac_solar -> sec_pac_solar (any domain,
+        # not just "sensor." - HA's own influxdb integration tags every entity
+        # by its object_id alone, regardless of domain, so a switch/binary_sensor
+        # entity like heatpump_duty_sensor needs the same stripping or it is
+        # never found there).
+        entity_id = sensor.split(".", 1)[1] if "." in sensor else sensor
 
         # Use default measurement (for backward compatibility)
         return self._build_influx_query_for_measurement(
@@ -3714,10 +3716,9 @@ class RetrieveHass:
         """Fetch and process data for a single sensor with auto-discovery."""
         self.logger.debug(f"Retrieving sensor: {sensor}")
 
-        # Clean sensor name (remove sensor. prefix if present)
-        entity_id = (
-            sensor.replace(sensor_prefix, "") if sensor.startswith(sensor_prefix) else sensor
-        )
+        # Clean sensor name (remove the domain prefix of any domain, not just
+        # "sensor." - see _build_influx_query's own comment above for why).
+        entity_id = sensor.split(".", 1)[1] if "." in sensor else sensor
 
         # Auto-discover which measurement contains this entity
         measurement = self._discover_entity_measurement(client, entity_id)

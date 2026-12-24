@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import contextvars
-import errno
 import hashlib
 import hmac
 import json
@@ -65,7 +64,14 @@ from emhass.command_line import (
     weather_forecast_cache,
 )
 from emhass.connection_manager import close_global_connection, get_websocket_client, is_connected
-from emhass.persistence import load_json_blob, save_json_blob
+from emhass.mqtt_discovery import mqtt_discovery_loop
+from emhass.persistence import (
+    load_json_blob,
+    save_json_blob,
+    save_room_schedule_day_logic,
+    validate_room_schedule_day_payload,
+    write_config_json,
+)
 from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import (
     DRY_RUN_ACTIONS,
@@ -100,7 +106,6 @@ from emhass.utils import (
     param_to_config,
     private_temp_dir,
     read_flag,
-    replace_file,
     save_shape_faults,
     stored_config_faults,
     stored_db_logins,
@@ -223,6 +228,7 @@ emhass_conf: dict[str, Path] = {}
 entity_path: Path = Path()
 params_secrets: dict[str, str | float] = {}
 continual_publish_thread: list = []
+mqtt_discovery_thread: list = []
 injection_dict: dict = {}
 
 templates = jinja2.Environment(
@@ -549,41 +555,12 @@ def _config_save_slot() -> Path:
     return server_pins.config_save_slot(emhass_conf)
 
 
-async def _write_config_json(path: Path, content: str) -> None:
-    """Replace config.json whole, or write it in place where it cannot be replaced: a
-    config.json bind-mounted on its own (docker run -v ./config.json:...) is a mount
-    point, and renaming over it fails with EBUSY. The content is built before this runs,
-    so only the write itself is left to fail there. In place, a link at config.json is
-    refused and never followed (state_files.write_in_place_outside_private).
-
-    SharedFolderWrite (answered with CONFIG_NOT_SAVED_TEXT and its reason) when
-    config.json is a link into the private folder, a folder, its folder is not there,
-    or, in place, a link, not a regular file, a hard link, read-only, replaced on the
-    host or no longer there."""
-    try:
-        await replace_file(path, content)
-    except state_files.SharedFolderWrite:
-        raise
-    except OSError as e:
-        if os.path.isdir(path):  # EISDIR (Windows: EACCES); nothing was written
-            raise state_files.SharedFolderWrite("config.json was not written: a folder") from e
-        if isinstance(e, FileNotFoundError) and not os.path.isdir(
-            os.path.dirname(os.path.abspath(path))
-        ):
-            # a missing file is made, so this is its folder gone (anything else: as before)
-            raise state_files.SharedFolderWrite(
-                "config.json was not written: its folder is not there"
-            ) from e
-        if e.errno not in (errno.EBUSY, errno.EXDEV):
-            raise
-        try:
-            await asyncio.to_thread(
-                state_files.write_in_place_outside_private, path, content.encode("utf-8")
-            )
-        except FileNotFoundError as exc:
-            there = os.path.isdir(os.path.dirname(os.path.abspath(path)))
-            reason = "not there" if there else "its folder is not there"
-            raise state_files.SharedFolderWrite(f"config.json was not written: {reason}") from exc
+# Moved to persistence.write_config_json so mqtt_discovery.py's deadline-hour
+# write-back can reuse the exact same atomic-write primitive without a
+# web_server<->mqtt_discovery circular import. Kept as a local alias here so
+# this module's one existing call site (and CONFIG_NOT_SAVED_TEXT's own
+# reasoning above it) needs no further change.
+_write_config_json = write_config_json
 
 
 async def _wait_for_lock(slot, timeout_s: float) -> bool:
@@ -1249,6 +1226,34 @@ async def save_room_schedule():
         "room_thermal_schedule.json",
         {"weekSchedule": payload.get("weekSchedule", {}), "presets": payload.get("presets", {})},
         app.logger,
+    )
+    if not ok:
+        return await make_response({"error": "failed to save schedule"}, 500)
+    return await make_response({"status": "saved"}, 201)
+
+
+@app.route("/room-schedule/day/<day>", methods=["POST"])
+async def save_room_schedule_day(day: str):
+    """Update one room's schedule for one day only, merging into the
+    persisted weekly blob server-side (so a caller - e.g. a Home Assistant
+    automation driven by a per-day-of-week dropdown - never has to GET,
+    merge, and re-POST the whole week itself just to change one day)."""
+    if day not in _VALID_SCHEDULE_DAYS:
+        return await make_response({"error": f"unknown day '{day}'"}, 400)
+    try:
+        payload = await request.get_json(force=True)
+    except Exception:
+        return await make_response({"error": "invalid JSON body"}, 400)
+    error = validate_room_schedule_day_payload(payload)
+    if error:
+        return await make_response({"error": error}, 400)
+    ok = await save_room_schedule_day_logic(
+        emhass_conf,
+        app.logger,
+        day,
+        payload["room"],
+        payload["min_temperatures"],
+        payload.get("max_temperatures"),
     )
     if not ok:
         return await make_response({"error": "failed to save schedule"}, 500)
@@ -3137,9 +3142,19 @@ def _saved_continual_publish(params: str) -> bool:
     return bool(saved.get("continual_publish", False))
 
 
+def _saved_mqtt_discovery_enabled(params: str) -> bool:
+    """Whether mqtt_discovery_enabled is on in the saved configuration - same
+    saved-config-only gating as _saved_continual_publish, for the same reason
+    (a runtime-only override must not start a persistent background task that
+    outlives this one request)."""
+    saved = orjson.loads(params).get("retrieve_hass_conf") or {}
+    return bool(saved.get("mqtt_discovery_enabled", False))
+
+
 async def _action_call_unlocked(action_name: str):
     """Existing action dispatch, called with the live-optimization slot if needed."""
     global continual_publish_thread
+    global mqtt_discovery_thread
     global injection_dict
 
     # A body that is not declared as JSON is refused; an empty body is fine
@@ -3214,6 +3229,20 @@ async def _action_call_unlocked(action_name: str):
                 continual_publish, input_data_dict, entity_path, app.logger
             )
             continual_publish_thread.append(continual_loop)
+
+    # Handle MQTT Discovery Threading - same saved-config-only gating and
+    # single-instance tracking as Continual Publish Threading above.
+    if input_data_dict["retrieve_hass_conf"].get("mqtt_discovery_enabled", False):
+        if not _saved_mqtt_discovery_enabled(params):
+            app.logger.info(
+                "mqtt_discovery_enabled is set for this run only: the background loop "
+                "starts only when it is enabled in the saved configuration"
+            )
+        elif len(mqtt_discovery_thread) == 0:
+            mqtt_loop = app.add_background_task(
+                mqtt_discovery_loop, input_data_dict, emhass_conf, app.logger
+            )
+            mqtt_discovery_thread.append(mqtt_loop)
 
     # Execute Action
     try:

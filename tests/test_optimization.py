@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 import copy
+import importlib.util
 import pathlib
 import pickle
 import random
@@ -20037,6 +20038,842 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         # mostly-sub-zero-outdoor horizon with a 17-24 degC comfort band -
         # otherwise every assertion above would pass vacuously at all-zeros.
         self.assertTrue(np.any(heat_on > 0.5))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_basic_solve(self):
+        """weather_curve_solver=minlp_scip (optimization_minlp.py): same
+        single-room scope as test_rc_physics_weather_curve_milp_matches_
+        independent_simulation above, but solved with a genuinely continuous
+        supply temperature via a separate pyscipopt problem instead of the
+        MILP's discretized-candidate grid. Checks it reaches a feasible,
+        comfort-respecting solve with the expected output columns - not a
+        cross-check against the MILP path itself (that comparison's own
+        baseline didn't converge even for the simplest case - see
+        memory/project_emhass_nuc_oom_milp_minlp.md - so it isn't asserted
+        here), just that this path works and stays in its documented scope.
+        """
+        n = 48  # matches self.df_input_data_dayahead's own fixed row count
+        # (opt.num_timesteps is fixed by the Optimization object's own
+        # construction, not by whatever frame is passed to
+        # perform_optimization - this must match it exactly)
+        outdoor_temps = 5.0 - 3.0 * np.cos(np.arange(n) * 2 * np.pi / n)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 1.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.0,  # in scope - see check_eligibility
+            }
+        )
+        # offset=40 (not 30): at offset=30 the curve's own max_supply-reachable-
+        # via-outdoor ceiling (~28C at this profile's coldest point) cannot
+        # physically sustain the 17C floor once h is correctly tied to the real
+        # supply-air delta (see optimization_minlp.py's h==max(0,delta_supply)
+        # fix) - this was only "solvable" before via the bug this fixture
+        # unintentionally exercised.
+        heating_curve = {"slope": -1.0, "offset": 40.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].values
+        unit_prod_price = df[opt.var_prod_price].values
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        # A feasible time-limited incumbent is acceptable too (SCIP's own
+        # solve-time variance on this problem class is a separate, open
+        # question - see memory/project_emhass_nuc_oom_milp_minlp.md); what
+        # this test checks is that the code path produces a feasible,
+        # comfort-respecting dispatch at all, not solve speed.
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        for col in (
+            "P_PV",
+            "P_Load",
+            "P_grid_pos",
+            "P_grid_neg",
+            "P_grid",
+            "P_deferrable0",
+            "predicted_temp_heater0",
+            "supply_temp_target_heater0",
+            "cost_profit",
+        ):
+            self.assertIn(col, res.columns)
+        temp = res["predicted_temp_heater0"].to_numpy(dtype=float)
+        self.assertTrue(np.all(temp >= 17.0 - 1e-6))
+        self.assertTrue(np.all(temp <= 24.0 + 1e-6))
+        supply = res["supply_temp_target_heater0"].to_numpy(dtype=float)
+        self.assertTrue(np.all(supply >= heating_curve["min_supply"] - 1e-6))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_honors_per_step_min_temperatures(self):
+        """A non-flat min_temperatures list must be honored per step, not
+        collapsed to one scalar. Previously perform_minlp_optimization did
+        `min_temp = float(next((v for v in min_temps if v is not None), 18.0))`
+        - picking ONE value (the first non-None entry) and applying it flat
+        across the whole horizon, silently discarding any real per-step
+        variation (e.g. from a saved thermal_comfort.html weekly schedule,
+        already resolved into min_temperatures by
+        utils.flatten_room_schedule before this module ever sees it). Same
+        single-room fixture as test_weather_curve_minlp_scip_basic_solve,
+        but with a floor that steps UP partway through the horizon: under
+        the old bug the solver would have no economic reason to ever rise
+        above the first (low) scalar, so a held-up second half proves the
+        per-step bound is real, not the vacuous case of both halves
+        agreeing by coincidence."""
+        n = 48
+        outdoor_temps = 5.0 - 3.0 * np.cos(np.arange(n) * 2 * np.pi / n)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 1.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.0,
+            }
+        )
+        heating_curve = {"slope": -1.0, "offset": 40.0, "min_supply": 25.0, "max_supply": 55.0}
+        # First half floor 17C, second half floor 21C (start_temperature's
+        # own step [0] stays None, matching the basic-solve fixture's own
+        # convention of leaving step 0 unconstrained for the pinned start).
+        min_temperatures = [None] + [17.0] * (n // 2 - 1) + [21.0] * (n // 2)
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": min_temperatures,
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].values
+        unit_prod_price = df[opt.var_prod_price].values
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        temp = res["predicted_temp_heater0"].to_numpy(dtype=float)
+        # Cost-minimizing: the first half should sit near its own (lower)
+        # floor, not already at the second half's higher one.
+        self.assertTrue(np.any(temp[: n // 2] < 21.0 - 1e-6))
+        # The bug this guards against: a flat 17.0 scalar would let the
+        # second half drift below 21.0 too - assert it does not.
+        self.assertTrue(np.all(temp[n // 2 :] >= 21.0 - 1e-6))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_rejects_out_of_scope_config(self):
+        """check_eligibility must raise a clear, specific reason - not ever
+        silently fall back to the MILP path - for configurations outside
+        optimization_minlp.py's documented scope (AGENTS.md Section 5: a
+        behaviour-changing config combination needs a clear error, not a
+        silent substitution)."""
+        from emhass.optimization_minlp import check_eligibility
+
+        optim_conf = copy.deepcopy(self.optim_conf)
+        optim_conf["weather_curve_solver"] = "minlp_scip"
+        optim_conf["def_load_config"] = []  # zero weather_curve rooms
+        reason = check_eligibility(optim_conf, self.plant_conf, self.costfun)
+        self.assertIsNotNone(reason)
+        self.assertIn("exactly one", reason)
+
+        optim_conf["def_load_config"] = [
+            {"thermal_battery": {"supply_temp_is_decision_variable": True, "rc_physics_dispatch": {}}}
+        ]
+        # A single, plain (non-dynamic) battery is in scope (see
+        # _check_battery_eligibility) - set_battery_dynamic=True is not.
+        optim_conf["set_use_battery"] = True
+        optim_conf["set_battery_dynamic"] = True
+        reason = check_eligibility(optim_conf, self.plant_conf, self.costfun)
+        self.assertIsNotNone(reason)
+        self.assertIn("set_battery_dynamic", reason)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_load_splitting_matches_def_minimum_on_time(self):
+        """A deferrable load with def_minimum_on_time=0 must be freely
+        splittable (matching the real MILP's own param_target_energy
+        constraint - no sequencing term at all), while a program_based load
+        must always land in one contiguous block regardless of
+        def_minimum_on_time (this module's own deliberate narrowing - see
+        optimization_minlp.py's module docstring). Two isolated cheap price
+        steps, far apart, make the right answer unambiguous: the splittable
+        load should take both; the program_based load cannot (no 2
+        consecutive cheap steps exist) and must pay for at least one
+        expensive step instead.
+        """
+        n = 48
+        outdoor_temps = np.full(n, 19.0)  # mild - keeps the room's own heat_on out of this test
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 3
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0, 1000.0, 1000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0, 0.0, 0.0]
+        self.optim_conf["is_electric_load"] = [True, True, True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None, None, None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0, 1.0, 1.0]  # 2 steps each at 0.5h/step
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False, True, True]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False, False, False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0, 0.0, 0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0, 0.0, 0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0, 0, 0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0, 0, 0]
+        self.optim_conf["set_deferrable_max_startups"] = [0, 0, 0]
+        self.optim_conf["def_minimum_on_time"] = [0, 0, 0]  # both test loads: 0 -> splittable by default
+        self.optim_conf["def_minimum_off_time"] = [0, 0, 0]
+        self.optim_conf["load_type"] = ["", "fixed_power_non_splittable", "program_based"]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}, {}, {}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 1.0
+        unit_load_cost[10] = 0.01
+        unit_load_cost[30] = 0.01
+        unit_prod_price = np.zeros(n)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        splittable_on = np.flatnonzero(res["P_deferrable1"].to_numpy(dtype=float) > 1.0)
+        program_on = np.flatnonzero(res["P_deferrable2"].to_numpy(dtype=float) > 1.0)
+        self.assertEqual(len(splittable_on), 2)
+        self.assertEqual(len(program_on), 2)
+        # Splittable load: free to take both isolated cheap steps.
+        np.testing.assert_array_equal(splittable_on, [10, 30])
+        # program_based load: forced into one contiguous block - cannot also
+        # land on exactly {10, 30} (not adjacent), so it must differ from the
+        # splittable load's placement, and its own two steps must be adjacent.
+        self.assertEqual(program_on[1] - program_on[0], 1)
+        self.assertFalse(np.array_equal(program_on, splittable_on))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_battery_and_profile_load(self):
+        """weather_curve_solver=minlp_scip with a battery (previously always
+        refused by check_eligibility) and a profile-based deferrable load (a
+        list nominal_power_of_deferrable_loads entry - the real MILP's own
+        "sequence load" representation, e.g. from load_programs). Checks:
+        SOC stays within [soc_min, soc_max] throughout, the battery can
+        both charge and discharge, and the profile load's dispatched power
+        follows the given shape exactly at whichever start step is chosen
+        (not flattened to its average, not split)."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)  # mild - keeps the room's own heat_on out of this test
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        profile = [500.0, 1500.0, 300.0]
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 1
+        self.plant_conf["number_of_inverters"] = 1
+        self.plant_conf["inverter_is_hybrid"] = False
+        self.plant_conf["battery_nominal_energy_capacity"] = 2000.0
+        self.plant_conf["battery_discharge_power_max"] = 1000.0
+        self.plant_conf["battery_charge_power_max"] = 1000.0
+        self.plant_conf["battery_discharge_efficiency"] = 0.95
+        self.plant_conf["battery_charge_efficiency"] = 0.95
+        self.plant_conf["battery_minimum_state_of_charge"] = 0.2
+        self.plant_conf["battery_maximum_state_of_charge"] = 0.9
+        self.plant_conf["battery_target_state_of_charge"] = 0.5
+        self.plant_conf["battery_self_discharge_power"] = 0.0
+        self.plant_conf["battery_charge_power_derating"] = []
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = True
+        self.optim_conf["set_battery_dynamic"] = False
+        self.optim_conf["set_nodischarge_to_grid"] = True
+        self.optim_conf["set_nocharge_from_grid"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 2
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0, profile]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0, 0.0]
+        self.optim_conf["is_electric_load"] = [True, True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None, None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0, len(profile)]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False, True]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False, False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0, 0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0, 0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["set_deferrable_max_startups"] = [0, 0]
+        self.optim_conf["def_minimum_on_time"] = [0, 0]
+        self.optim_conf["def_minimum_off_time"] = [0, 0]
+        self.optim_conf["load_type"] = ["", "program_based"]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}, {}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.20
+        unit_load_cost[5:10] = 0.01  # cheap window: battery should charge, profile load should run here
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn("P_batt", res.columns)
+        self.assertIn("SOC_opt", res.columns)
+        soc = res["SOC_opt"].to_numpy(dtype=float)
+        self.assertTrue(np.all(soc >= 0.2 - 1e-6))
+        self.assertTrue(np.all(soc <= 0.9 + 1e-6))
+        p_batt = res["P_batt"].to_numpy(dtype=float)
+        self.assertTrue(np.any(p_batt < -1.0))  # charges at some point
+        self.assertTrue(np.any(p_batt > 1.0))  # discharges at some point
+
+        p_profile_load = res["P_deferrable1"].to_numpy(dtype=float)
+        on_steps = np.flatnonzero(p_profile_load > 1.0)
+        self.assertEqual(len(on_steps), len(profile))
+        start = int(on_steps[0])
+        np.testing.assert_allclose(p_profile_load[start : start + len(profile)], profile, atol=1.0)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_supply_temp_ramp_limit(self):
+        """heating_curve["max_ramp_c_per_h"] (this module's own addition - a
+        real heat pump cannot jump its flow temperature instantly) must cap
+        |supply_temp[t] - supply_temp[t-1]| at max_ramp_c_per_h * dt_h every
+        step. An isolated cheap price step, surrounded by expensive ones,
+        gives the unconstrained solver a reason to spike supply_temp up and
+        straight back down - exactly what the limit should prevent.
+        """
+        n = 48
+        outdoor_temps = 5.0 - 3.0 * np.cos(np.arange(n) * 2 * np.pi / n)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 1.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.0,
+            }
+        )
+        dt_h = 0.5
+        max_ramp_c_per_h = 4.0  # 1C per 15 min -> 2C max per 30-min step here
+        heating_curve = {
+            "slope": -1.0,
+            "offset": 40.0,
+            "min_supply": 25.0,
+            "max_supply": 55.0,
+            "max_ramp_c_per_h": max_ramp_c_per_h,
+        }
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 1.0
+        unit_load_cost[20] = 0.01  # isolated cheap step: a free solve would spike supply here
+        unit_prod_price = np.zeros(n)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        supply = res["supply_temp_target_heater0"].to_numpy(dtype=float)
+        max_step = max_ramp_c_per_h * dt_h
+        max_actual_diff = np.max(np.abs(np.diff(supply)))
+        self.assertLessEqual(max_actual_diff, max_step + 1e-6)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_supply_temp_lag(self):
+        """heating_curve["supply_tau_h"] (this module's own addition - the
+        heat pump's physical inertia, independent of max_ramp_c_per_h's hard
+        cap) must produce a supply_temp_actual_heater0 column that is the
+        exact EMA of the setpoint column (supply_temp_target_heater0) with
+        that time constant, and must lag it strictly less (smaller
+        step-to-step swings) given the same isolated-cheap-step incentive to
+        spike the setpoint."""
+        n = 48
+        outdoor_temps = 5.0 - 3.0 * np.cos(np.arange(n) * 2 * np.pi / n)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 1.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.0,
+            }
+        )
+        dt_h = 0.5
+        supply_tau_h = 1.0  # alpha = 0.5/1.0 = 0.5 per step - a clearly partial, visible lag
+        heating_curve = {
+            "slope": -1.0,
+            "offset": 40.0,
+            "min_supply": 25.0,
+            "max_supply": 55.0,
+            "supply_tau_h": supply_tau_h,
+        }
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 1.0
+        unit_load_cost[20] = 0.01
+        unit_prod_price = np.zeros(n)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn("supply_temp_actual_heater0", res.columns)
+        setpoint = res["supply_temp_target_heater0"].to_numpy(dtype=float)
+        actual = res["supply_temp_actual_heater0"].to_numpy(dtype=float)
+
+        # Both columns are independently rounded to 2 decimals (see
+        # optimization_minlp.py's own np.round(sol_val(...), 2)); replaying
+        # the EMA from the already-rounded setpoint compounds that rounding
+        # step over step, so atol allows for that rather than the solver's
+        # own (much tighter) internal precision.
+        alpha = dt_h / supply_tau_h
+        recomputed_actual = np.zeros(n)
+        recomputed_actual[0] = setpoint[0]
+        for t in range(1, n):
+            recomputed_actual[t] = recomputed_actual[t - 1] + alpha * (setpoint[t] - recomputed_actual[t - 1])
+        np.testing.assert_allclose(actual, recomputed_actual, atol=0.02)
+
+        # The lagged signal must swing less than the raw setpoint somewhere -
+        # a visible lag, not a no-op pass-through.
+        self.assertLess(np.max(np.abs(np.diff(actual))), np.max(np.abs(np.diff(setpoint))))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    def test_add_min_on_off_time_constraints_forces_contiguous_runs(self):
+        """optimization_minlp.add_min_on_off_time_constraints, tested in
+        isolation against a small standalone pyscipopt model (not the full
+        RC/battery/load problem) so it doesn't need to introspect a solved
+        Model's internals. Two isolated cheap single steps, far apart, with
+        min_on_steps=3: using either cheap step forces 2 extra (expensive)
+        neighbours into the same run, so the optimum is two contiguous
+        3-step runs, not two isolated 1-step picks."""
+        from pyscipopt import Model, quicksum
+
+        from emhass.optimization_minlp import add_min_on_off_time_constraints
+
+        n = 20
+        cost = [1.0] * n
+        cost[5] = 0.01
+        cost[14] = 0.01
+
+        m = Model("test_min_on_off")
+        m.hideOutput()
+        heat_on = [m.addVar(vtype="B", name=f"on_{t}") for t in range(n)]
+        m.addCons(quicksum(heat_on) == 6)
+        add_min_on_off_time_constraints(m, heat_on, min_on_steps=3, min_off_steps=2)
+        m.setObjective(quicksum(cost[t] * heat_on[t] for t in range(n)), "minimize")
+        m.optimize()
+
+        self.assertGreater(m.getNSols(), 0)
+        best = m.getBestSol()
+        on_vals = [round(m.getSolVal(best, v)) for v in heat_on]
+
+        # Every maximal run of 1s not touching either edge must be >= 3 long
+        # (edge-touching runs may be shorter: the constraint only governs
+        # transitions the model can see complete within the horizon).
+        runs = []
+        i = 0
+        while i < n:
+            if on_vals[i] == 1:
+                j = i
+                while j < n and on_vals[j] == 1:
+                    j += 1
+                runs.append((i, j - i))  # (start_index, length)
+                i = j
+            else:
+                i += 1
+        for start, length in runs:
+            if start > 0 and start + length < n:
+                self.assertGreaterEqual(length, 3)
+
+        self.assertEqual(sum(on_vals), 6)
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(on_vals[5], 1)
+        self.assertEqual(on_vals[14], 1)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_water_loop_charge_cost(self):
+        """heating_curve["water_loop_wh_per_c"] (this module's own addition -
+        raising the water loop's own temperature costs real energy, not just
+        real time) must make elec_hp == (Q_emit*emitter_power_scale_w +
+        max(0, water_loop_wh_per_c/dt_h*(supply_actual[t]-supply_actual[t-1])))
+        * inv_cop exactly, using the q_emit_heater0/inv_cop_heater0 diagnostic
+        columns this module now also exposes - not just "some extra cost
+        appears somewhere"."""
+        n = 48
+        outdoor_temps = 5.0 - 3.0 * np.cos(np.arange(n) * 2 * np.pi / n)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 1.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.0,
+            }
+        )
+        dt_h = 0.5
+        supply_tau_h = 1.0
+        water_loop_wh_per_c = 10.0
+        heating_curve = {
+            "slope": -1.0,
+            "offset": 40.0,
+            "min_supply": 25.0,
+            "max_supply": 55.0,
+            "supply_tau_h": supply_tau_h,
+            "water_loop_wh_per_c": water_loop_wh_per_c,
+        }
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 1.0
+        unit_load_cost[20] = 0.01
+        unit_prod_price = np.zeros(n)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        for col in ("q_emit_heater0", "inv_cop_heater0", "heat_on_heater0"):
+            self.assertIn(col, res.columns)
+
+        q_emit = res["q_emit_heater0"].to_numpy(dtype=float)
+        inv_cop = res["inv_cop_heater0"].to_numpy(dtype=float)
+        supply_actual = res["supply_temp_actual_heater0"].to_numpy(dtype=float)
+        elec_hp = res["P_deferrable0"].to_numpy(dtype=float)
+
+        charge_rate = np.zeros(n)
+        charge_rate[1:] = np.maximum(0.0, water_loop_wh_per_c / dt_h * np.diff(supply_actual))
+        expected_elec = (q_emit * 100.0 + charge_rate) * inv_cop  # emitter_power_scale_w=100.0 above
+        # t=0 is pinned (elec_hp[0]==0.0, Q_emit[0]==0.0) - compare from t=1.
+        np.testing.assert_allclose(elec_hp[1:], expected_elec[1:], atol=1.0)
+
+        # The charging term must actually matter somewhere (a non-trivial
+        # addition, not a no-op): supply_actual rises at some point given the
+        # oscillating outdoor_temps pushing curve_anchor around.
+        self.assertTrue(np.any(charge_rate > 1.0))
 
     def _run_power_change_scenario(self, weights, prices, n=4, load_overrides=None, **runtime):
         """Small, flat-load MILP for the optional total-variation preference."""

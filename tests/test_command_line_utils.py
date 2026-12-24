@@ -29,6 +29,7 @@ from emhass.command_line import (
     SetupContext,
     _apply_df_freq_horizon,
     _get_closest_index,
+    _label_day_profile,
     _load_opt_res_latest,
     _prepare_dayahead_optim,
     _publish_and_update_freq,
@@ -2456,6 +2457,180 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             any("sensor.heat" in str(args) for args in call_args_list),
             "Should publish heating demand for a thermal_source (topology) load",
         )
+
+    def test_label_day_profile_matches_known_presets_and_falls_back_to_custom(self):
+        """_label_day_profile must recognize the two real presets seeded into
+        room_thermal_schedule.json this session (werkdag,
+        thuiswerkdag_weekend) and fall back to "aangepast" for anything
+        that matches neither - never silently guess a wrong preset name."""
+        werkdag = (
+            [17.0] * 13 + [20.0] * 6 + [18.0] * 11 + [19.0] * 4 + [20.0] * 12 + [17.0] * 2
+        )
+        thuiswerkdag_weekend = (
+            [17.0] * 13 + [20.0] * 3 + [19.0] * 18 + [20.0] * 12 + [17.0] * 2
+        )
+        self.assertEqual(_label_day_profile(werkdag), "werkdag")
+        self.assertEqual(_label_day_profile(thuiswerkdag_weekend), "thuiswerkdag_weekend")
+        self.assertEqual(_label_day_profile([18.0] * 48), "aangepast")
+        self.assertEqual(_label_day_profile([17.0] * 24), "aangepast")  # wrong length
+
+    async def test_publish_comfort_targets_resolves_saved_schedule(self):
+        """_publish_comfort_targets must publish the room's CURRENT effective
+        min_temperature, resolved live from room_thermal_schedule.json for
+        the real moment of publishing - not a cached/default value."""
+        params = await TestCommandLineAsyncUtils.get_test_params()
+        params["retrieve_hass_conf"]["time_zone"] = "Europe/Amsterdam"
+        params["optim_conf"]["def_load_config"] = [{"thermal_battery": {"name": "Woonkamer"}}]
+        params["optim_conf"]["number_of_deferrable_loads"] = 1
+        runtimeparams = {
+            "custom_comfort_target_id": [
+                {"entity_id": "sensor.comfort", "unit_of_measurement": "°C", "friendly_name": "Comfort"}
+            ],
+        }
+        params["passed_data"] = runtimeparams
+        params_json = orjson.dumps(params).decode("utf-8")
+        input_data_dict = await set_input_data_dict(
+            emhass_conf, "profit", params_json, None, "publish-data", logger, get_data_from_file=True
+        )
+        # Monday 10:00 local -> slot 20 (10h * 2). Give that slot a
+        # distinctive value so a wrong slot/day lookup is easy to catch.
+        # pytz.timezone(...).localize(...), NOT tzinfo=pytz.timezone(...) -
+        # the latter uses Amsterdam's historical LMT offset, not CET/CEST
+        # (the classic pytz footgun), landing on 10:42 instead of 10:00.
+        monday_10am = pytz.timezone("Europe/Amsterdam").localize(datetime(2026, 12, 21, 10, 0))
+        slots = [{"slot": i, "temp_min": 18.0, "temp_max": 24.0} for i in range(48)]
+        slots[20] = {"slot": 20, "temp_min": 21.5, "temp_max": 24.0}
+        schedule_blob = {"weekSchedule": {"Monday": {"Woonkamer": slots}}, "presets": {}}
+        idx = pd.date_range(end=pd.Timestamp.now(tz="Europe/Paris"), periods=1, freq="30min")
+        mock_df = pd.DataFrame(
+            {
+                "P_PV": [0.0],
+                "P_Load": [0.0],
+                "P_grid": [0.0],
+                "optim_status": ["Optimal"],
+                "unit_load_cost": [0.1],
+                "unit_prod_price": [0.05],
+            },
+            index=idx,
+        )
+        input_data_dict["rh"].post_data = AsyncMock(return_value=True)
+        with (
+            patch("emhass.command_line._get_closest_index", return_value=0),
+            patch("emhass.command_line.load_json_blob", AsyncMock(return_value=schedule_blob)),
+            time_machine.travel(monday_10am, tick=False),
+        ):
+            await publish_data(input_data_dict, logger, opt_res_latest=mock_df)
+        comfort_calls = [
+            c
+            for c in input_data_dict["rh"].post_data.call_args_list
+            if "sensor.comfort_target_heater0" in str(c)
+        ]
+        self.assertEqual(len(comfort_calls), 1, "Should publish exactly one comfort-target post")
+        published_series = comfort_calls[0].args[0]
+        self.assertAlmostEqual(float(published_series.iloc[0]), 21.5)
+        # Per-day-of-week profile labels ride along as attributes - "Monday" is
+        # the only day in this test's schedule_blob, and its array (mostly
+        # 18.0 with one 21.5 slot) matches neither known preset, so it must
+        # be labelled "aangepast" (custom), not silently guessed as one.
+        day_labels = comfort_calls[0].kwargs["extra_attributes"]
+        self.assertEqual(day_labels, {"maandag": "aangepast"})
+
+    async def test_publish_comfort_targets_absent_without_saved_schedule(self):
+        """Zero-config behaviour: a room with no saved room_thermal_schedule.json
+        entry (the real default - no file written yet) publishes nothing under
+        custom_comfort_target_id."""
+        params = await TestCommandLineAsyncUtils.get_test_params()
+        params["optim_conf"]["def_load_config"] = [{"thermal_battery": {"name": "Woonkamer"}}]
+        params["optim_conf"]["number_of_deferrable_loads"] = 1
+        params_json = orjson.dumps(params).decode("utf-8")
+        input_data_dict = await set_input_data_dict(
+            emhass_conf, "profit", params_json, None, "publish-data", logger, get_data_from_file=True
+        )
+        idx = pd.date_range(end=pd.Timestamp.now(tz="Europe/Paris"), periods=1, freq="30min")
+        mock_df = pd.DataFrame(
+            {
+                "P_PV": [0.0],
+                "P_Load": [0.0],
+                "P_grid": [0.0],
+                "optim_status": ["Optimal"],
+                "unit_load_cost": [0.1],
+                "unit_prod_price": [0.05],
+            },
+            index=idx,
+        )
+        input_data_dict["rh"].post_data = AsyncMock(return_value=True)
+        with (
+            patch("emhass.command_line._get_closest_index", return_value=0),
+            patch(
+                "emhass.command_line.load_json_blob",
+                AsyncMock(return_value={"weekSchedule": {}, "presets": {}}),
+            ),
+        ):
+            await publish_data(input_data_dict, logger, opt_res_latest=mock_df)
+        comfort_calls = [
+            c for c in input_data_dict["rh"].post_data.call_args_list if "comfort" in str(c)
+        ]
+        self.assertEqual(comfort_calls, [], "No saved schedule -> nothing published")
+
+    async def test_publish_load_plans_states(self):
+        """_publish_load_plans reports 'niet gepland' with no on-steps, 'nu
+        bezig' when the current step sits inside the planned window, and the
+        HH:MM start time otherwise - for a load configured as manual."""
+        params = await TestCommandLineAsyncUtils.get_test_params()
+        params["optim_conf"]["number_of_deferrable_loads"] = 1
+        params["optim_conf"]["is_manual_load"] = [True]
+        runtimeparams = {
+            "custom_load_plan_id": [
+                {"entity_id": "sensor.plan", "unit_of_measurement": "", "friendly_name": "Plan"}
+            ],
+        }
+        params["passed_data"] = runtimeparams
+
+        async def run_case(power_values, idx_closest):
+            local_params = copy.deepcopy(params)
+            local_params_json = orjson.dumps(local_params).decode("utf-8")
+            input_data_dict = await set_input_data_dict(
+                emhass_conf,
+                "profit",
+                local_params_json,
+                None,
+                "publish-data",
+                logger,
+                get_data_from_file=True,
+            )
+            idx = pd.date_range(
+                start="2026-12-21 00:00", periods=len(power_values), freq="30min", tz="Europe/Amsterdam"
+            )
+            mock_df = pd.DataFrame(
+                {
+                    "P_deferrable0": power_values,
+                    "P_PV": [0.0] * len(power_values),
+                    "P_Load": [0.0] * len(power_values),
+                    "P_grid": [0.0] * len(power_values),
+                    "optim_status": ["Optimal"] * len(power_values),
+                    "unit_load_cost": [0.1] * len(power_values),
+                    "unit_prod_price": [0.05] * len(power_values),
+                },
+                index=idx,
+            )
+            input_data_dict["rh"].post_data = AsyncMock(return_value=True)
+            with patch("emhass.command_line._get_closest_index", return_value=idx_closest):
+                await publish_data(input_data_dict, logger, opt_res_latest=mock_df)
+            calls = [
+                c
+                for c in input_data_dict["rh"].post_data.call_args_list
+                if "sensor.load_plan0" in str(c)
+            ]
+            self.assertEqual(len(calls), 1)
+            return calls[0].args[0].iloc[0]
+
+        # No on-steps anywhere -> not planned.
+        self.assertEqual(await run_case([0.0, 0.0, 0.0, 0.0], 0), "niet gepland")
+        # idx_closest (step 2) sits inside the on-window [1, 3] -> in progress.
+        self.assertEqual(await run_case([0.0, 500.0, 500.0, 500.0], 2), "nu bezig")
+        # idx_closest (step 0) is before the on-window [2, 3] -> upcoming, HH:MM.
+        state = await run_case([0.0, 0.0, 500.0, 500.0], 0)
+        self.assertRegex(state, r"^\d{2}:\d{2}$")
 
     async def test_regressor_preparation_errors(self):
         """

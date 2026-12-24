@@ -13695,6 +13695,20 @@ class Optimization:
         """
         sl_rooms = self._get_self_learning_room_indices()
         rc_rooms = self._get_rc_physics_room_indices()
+        # Experimental, opt-in: a genuinely continuous supply temperature for a
+        # single weather_curve room, solved directly against pyscipopt instead
+        # of this CVXPY problem (which cannot express the Carnot-COP relation
+        # without weather_curve's own exact-discretized-candidate MILP trick -
+        # see optimization_minlp.py's module docstring). Scope is deliberately
+        # narrow (one room, no battery/boiler/EV); check_eligibility raises a
+        # clear error rather than ever silently falling back to the MILP below.
+        if self.optim_conf.get("weather_curve_solver") == "minlp_scip":
+            from emhass.optimization_minlp import check_eligibility, perform_minlp_optimization
+
+            reason = check_eligibility(self.optim_conf, self.plant_conf, self.costfun)
+            if reason is not None:
+                raise ValueError(reason)
+            return perform_minlp_optimization(self, data_opt, p_pv, p_load, unit_load_cost, unit_prod_price)
         kwargs = {
             "soc_init": soc_init,
             "soc_final": soc_final,

@@ -164,6 +164,67 @@
         }
       }
     },
+    "/room-schedule/day/{day}": {
+      "post": {
+        "summary": "Update one room's schedule for one day only",
+        "description": "Merges a single room's temperature slots for a single day into the persisted weekly schedule server-side, so a caller (e.g. a per-day-of-week dropdown automation) never has to GET, merge, and re-POST the whole week itself.",
+        "parameters": [
+          {
+            "name": "day",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "room": {
+                    "type": "string"
+                  },
+                  "min_temperatures": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "max_temperatures": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "required": ["room", "min_temperatures"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Saved"
+          },
+          "400": {
+            "description": "Invalid JSON body or schedule payload"
+          },
+          "500": {
+            "description": "Save failure"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "503": {
+            "$ref": "#/components/responses/AuthUnavailable"
+          }
+        }
+      }
+    },
     "/set-config": {
       "post": {
         "summary": "Save config",
@@ -1596,6 +1657,16 @@
             },
             "title": "Inverter of each PV plant",
             "description": "Which inverter each PV plant is attached to: one 0-based inverter number per PV plant, in the order of pv_module_model. Required when number_of_inverters is greater than 1; ignored, with a warning, when it is 1. Several plants may share an inverter. Every inverter must appear in this list or in battery_inverter_index."
+          },
+          "weather_curve_solver": {
+            "type": "string",
+            "enum": [
+              "milp",
+              "minlp_scip"
+            ],
+            "default": "milp",
+            "title": "Weather-curve heat-pump dispatch solver",
+            "description": "How a room's weather_curve heat-pump dispatch resolves its supply-temperature/COP relation. 'milp' (default) discretizes supply temperature into _RC_WEATHER_CURVE_SUPPLY_CANDIDATES exact candidates, solved with the main CVXPY/HiGHS problem. 'minlp_scip' (experimental, requires the optional pyscipopt dependency) solves a genuine continuous supply temperature via a separate nonlinear solver, one room at a time. Only supported with exactly one weather_curve room and no battery, boiler or EV charger; anything else raises a clear error rather than silently falling back."
           },
           "cop_solver": {
             "type": "string",

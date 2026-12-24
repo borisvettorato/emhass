@@ -8344,6 +8344,179 @@ async def _publish_manual_load_actions(ctx: PublishContext, commitments: dict) -
         )
 
 
+#: Named presets seeded into room_thermal_schedule.json this session (see
+#: thermal_comfort.html / utils.flatten_room_schedule) - used only to derive
+#: a human-readable label per day of the week for _publish_comfort_targets.
+#: Read-only classification of already-persisted data: never written back,
+#: and a day matching neither preset (the user dragged it directly in
+#: thermal_comfort.html) is labelled _COMFORT_PROFILE_LABEL_CUSTOM rather
+#: than guessing.
+_KNOWN_COMFORT_PROFILES: dict[str, list[float]] = {
+    "werkdag": (
+        [17.0] * 13 + [20.0] * 6 + [18.0] * 11 + [19.0] * 4 + [20.0] * 12 + [17.0] * 2
+    ),
+    "thuiswerkdag_weekend": (
+        [17.0] * 13 + [20.0] * 3 + [19.0] * 18 + [20.0] * 12 + [17.0] * 2
+    ),
+}
+_COMFORT_PROFILE_LABEL_CUSTOM = "aangepast"
+_COMFORT_PROFILE_MATCH_TOLERANCE_C = 0.05
+_SCHEDULE_DAYS_NL = {
+    "Monday": "maandag",
+    "Tuesday": "dinsdag",
+    "Wednesday": "woensdag",
+    "Thursday": "donderdag",
+    "Friday": "vrijdag",
+    "Saturday": "zaterdag",
+    "Sunday": "zondag",
+}
+
+
+def _label_day_profile(day_min_temps: list) -> str:
+    """Classify one day's persisted 48-slot min-temperature array against
+    _KNOWN_COMFORT_PROFILES (small tolerance for float round-tripping
+    through JSON), or _COMFORT_PROFILE_LABEL_CUSTOM if it matches none."""
+    for name, profile in _KNOWN_COMFORT_PROFILES.items():
+        if len(day_min_temps) == len(profile) and all(
+            abs(float(a) - b) < _COMFORT_PROFILE_MATCH_TOLERANCE_C
+            for a, b in zip(day_min_temps, profile, strict=True)
+        ):
+            return name
+    return _COMFORT_PROFILE_LABEL_CUSTOM
+
+
+async def _publish_comfort_targets(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> None:
+    """Publish each thermal room's current effective comfort-band minimum -
+    the value resolved right now from its saved weekly schedule
+    (room_thermal_schedule.json, set via thermal_comfort.html / the
+    /room-schedule endpoints) - so a simple Home Assistant dashboard can
+    show "today's target temperature" without visiting EMHASS's own page.
+    Each day of the week also rides along as an attribute (see
+    _label_day_profile) - e.g. "maandag": "werkdag" - so the same dashboard
+    can show the whole week's pattern, not just today's live number.
+
+    Derived (not an opt_res column), published as a side-effect without
+    being added to the returned column set - same convention as
+    _publish_deferrable_states. Published only for a room that actually
+    has a saved schedule entry (on at least one day); a room with no saved
+    schedule - or no saved schedule file at all - publishes nothing here,
+    same zero-config-unaffected treatment as _publish_deferrable_states.
+    """
+    custom_target = ctx.params["passed_data"].get("custom_comfort_target_id")
+    if not custom_target:
+        return
+    schedule_blob = await load_json_blob(
+        ctx.emhass_conf, "room_thermal_schedule.json", ctx.logger, default={}
+    )
+    week_schedule = schedule_blob.get("weekSchedule") if isinstance(schedule_blob, dict) else None
+    if not isinstance(week_schedule, dict) or not week_schedule:
+        return
+    time_zone = ctx.input_data_dict.get("retrieve_hass_conf", {}).get("time_zone") or "UTC"
+    now_utc = pd.Timestamp(utils._get_now())
+    try:
+        now_local = now_utc.tz_convert(time_zone)
+    except Exception:
+        now_local = now_utc
+    def_load_config = ctx.optim_conf.get("def_load_config", [])
+    if not isinstance(def_load_config, list):
+        def_load_config = []
+    for k in range(ctx.optim_conf["number_of_deferrable_loads"]):
+        if k >= len(def_load_config) or k >= len(custom_target):
+            continue
+        thermal_battery = (def_load_config[k] or {}).get("thermal_battery")
+        if not isinstance(thermal_battery, dict):
+            continue
+        room_name = str(thermal_battery.get("name", "")).strip()
+        if not room_name:
+            continue
+        room_has_schedule = any(
+            isinstance(day_sched, dict) and room_name in day_sched
+            for day_sched in week_schedule.values()
+        )
+        if not room_has_schedule:
+            continue
+        min_temps, _ = utils.flatten_room_schedule(
+            week_schedule, room_name, now_local, pd.Timedelta(minutes=30), 1
+        )
+        day_labels = {}
+        for day_en, day_nl in _SCHEDULE_DAYS_NL.items():
+            day_sched = week_schedule.get(day_en)
+            slots = day_sched.get(room_name) if isinstance(day_sched, dict) else None
+            if not slots:
+                continue
+            day_min_temps = [s.get("temp_min") for s in slots if isinstance(s, dict)]
+            day_labels[day_nl] = _label_day_profile(day_min_temps)
+        entity_conf = custom_target[k]
+        await ctx.rh.post_data(
+            pd.Series([min_temps[0]], index=[opt_res_latest.index[ctx.idx]]),
+            0,
+            entity_conf["entity_id"],
+            "temperature",
+            entity_conf["unit_of_measurement"],
+            entity_conf["friendly_name"],
+            type_var="temperature",
+            extra_attributes=day_labels,
+            **ctx.common_kwargs,
+        )
+
+
+async def _publish_load_plans(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> None:
+    """Publish each manual load's next planned run window from the latest
+    optimization result, as a short human-readable string state: 'nu bezig'
+    while the current step is inside the planned on-window, the planned
+    start time (HH:MM) if the window is upcoming, or 'niet gepland' when
+    the plan has no on-steps at all. The full window rides along as
+    start/end attributes for a dashboard card that wants more detail.
+
+    Complementary to _publish_manual_load_actions (that one reports the
+    committed-timer workflow state; this one reports what the optimizer's
+    own latest plan says, with no commitment step involved). Published
+    only for loads configured with is_manual_load=true; a config with no
+    manual loads publishes nothing here (zero-config unaffected).
+    """
+    custom_plan = ctx.params["passed_data"].get("custom_load_plan_id")
+    if not custom_plan:
+        return
+    is_manual_load = ctx.optim_conf.get("is_manual_load", []) or []
+    if not isinstance(is_manual_load, list):
+        return
+    for k in range(ctx.optim_conf["number_of_deferrable_loads"]):
+        if k >= len(is_manual_load) or not is_manual_load[k]:
+            continue
+        if k >= len(custom_plan):
+            continue
+        col_name = f"P_deferrable{k}"
+        if col_name not in opt_res_latest.columns:
+            continue
+        power = opt_res_latest[col_name].to_numpy(dtype=float)
+        on_steps = np.where(power > 1.0)[0]
+        attrs: dict = {}
+        if len(on_steps) == 0:
+            state = "niet gepland"
+        else:
+            start_idx, end_idx = int(on_steps[0]), int(on_steps[-1])
+            attrs = {
+                "start": opt_res_latest.index[start_idx].isoformat(),
+                "end": opt_res_latest.index[end_idx].isoformat(),
+            }
+            if start_idx <= ctx.idx <= end_idx:
+                state = "nu bezig"
+            else:
+                state = opt_res_latest.index[start_idx].strftime("%H:%M")
+        entity_conf = custom_plan[k]
+        await ctx.rh.post_data(
+            pd.Series([state], index=[opt_res_latest.index[ctx.idx]]),
+            0,
+            entity_conf["entity_id"],
+            entity_conf.get("device_class", "enum"),
+            entity_conf["unit_of_measurement"],
+            entity_conf["friendly_name"],
+            type_var="categorical",
+            extra_attributes=attrs,
+            **ctx.common_kwargs,
+        )
+
+
 def _translate_ev_power_to_mode(
     power_w: float, min_1p: float, max_1p: float, min_3p: float, max_3p: float
 ) -> tuple[str, str]:
@@ -8591,6 +8764,11 @@ async def _publish_data(
     deferrable = await _publish_deferrable_loads(ctx, opt_res_latest)
     deferrable_states = await _publish_deferrable_states(ctx, opt_res_latest)
     thermal = await _publish_thermal_loads(ctx, opt_res_latest)
+    # Both derived (not opt_res columns, see their own docstrings), published as a
+    # side-effect without being added to cols_published - same convention as
+    # _publish_deferrable_states.
+    await _publish_comfort_targets(ctx, opt_res_latest)
+    await _publish_load_plans(ctx, opt_res_latest)
     await _maybe_record_legionella_completion(ctx, opt_res_latest)
     manual_load_commitments = await _maybe_record_manual_load_commitments(ctx, opt_res_latest)
     await _publish_manual_load_actions(ctx, manual_load_commitments)

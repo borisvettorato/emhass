@@ -490,6 +490,48 @@
       "default_value": false,
       "unit": "none"
     },
+    "mqtt_discovery_enabled": {
+      "friendly_name": "Publish comfort-profile selects via MQTT Discovery",
+      "Description": "Set to True to publish a genuinely interactive Home Assistant 'select' entity per (room, day-of-week) comfort-profile assignment via MQTT Discovery (the same mechanism Zigbee2MQTT/Tasmota/ESPHome use), so it can be changed directly from a Home Assistant dashboard. Requires the optional 'aiomqtt' package (the 'mqtt' extra) and a reachable MQTT broker (mqtt_broker_host). Defaults to False - no MQTT activity at all unless explicitly enabled.",
+      "input": "boolean",
+      "default_value": false,
+      "unit": "none"
+    },
+    "mqtt_broker_host": {
+      "friendly_name": "MQTT broker host",
+      "Description": "The IP address or hostname of your MQTT broker. Only used when mqtt_discovery_enabled is True.",
+      "input": "string",
+      "default_value": "",
+      "unit": "none"
+    },
+    "mqtt_broker_port": {
+      "friendly_name": "MQTT broker port",
+      "Description": "The port number for your MQTT broker. Defaults to 1883.",
+      "input": "int",
+      "default_value": 1883,
+      "unit": "count"
+    },
+    "mqtt_username": {
+      "friendly_name": "MQTT username",
+      "Description": "Username for the MQTT broker, if it requires authentication. Leave empty for an anonymous connection.",
+      "input": "string",
+      "default_value": "",
+      "unit": "none"
+    },
+    "mqtt_password": {
+      "friendly_name": "MQTT password",
+      "Description": "Password for the MQTT broker, if it requires authentication. Leave empty for an anonymous connection.",
+      "input": "string",
+      "default_value": "",
+      "unit": "none"
+    },
+    "mqtt_discovery_prefix": {
+      "friendly_name": "MQTT discovery prefix",
+      "Description": "The MQTT Discovery topic prefix Home Assistant's own MQTT integration listens on. Defaults to 'homeassistant' (Home Assistant's own default - only change this if you reconfigured discovery_prefix there too).",
+      "input": "string",
+      "default_value": "homeassistant",
+      "unit": "none"
+    },
     "publish_horizon_attributes": {
       "friendly_name": "Publish full-horizon Home Assistant attributes",
       "Description": "Defaults to true (existing behaviour): the published forecast and schedule entities that expose future values (PV/load forecasts, deferrable schedules, battery scheduled power/SOC, predicted temperatures, unit cost/price forecasts) carry the optimization horizon as a list/schedule state attribute (forecasts, deferrables_schedule, battery_scheduled_power, etc.). Set to false to keep those entities compact - current scalar state plus the metadata they already have (friendly_name, device_class, unit_of_measurement, state_class) only - so large horizons stay under Home Assistant's Recorder attribute size limit. Scalar-only entities are unaffected, and the optimization, its horizon and the /api/v1/plan endpoint are unchanged.",
@@ -742,6 +784,17 @@
       "Description": "Which inverter each PV plant is attached to: one 0-based inverter number per PV plant, in the order of pv_module_model. Required when number_of_inverters is greater than 1; ignored, with a warning, when it is 1. Several plants may share an inverter. Every inverter must appear in this list or in battery_inverter_index.",
       "input": "array.int",
       "default_value": null,
+      "unit": "none"
+    },
+    "weather_curve_solver": {
+      "friendly_name": "Weather-curve heat-pump dispatch solver",
+      "Description": "How a room's weather_curve heat-pump dispatch resolves its supply-temperature/COP relation. 'milp' (default) discretizes supply temperature into _RC_WEATHER_CURVE_SUPPLY_CANDIDATES exact candidates, solved with the main CVXPY/HiGHS problem. 'minlp_scip' (experimental, requires the optional pyscipopt dependency) solves a genuine continuous supply temperature via a separate nonlinear solver, one room at a time. Only supported with exactly one weather_curve room and no battery, boiler or EV charger; anything else raises a clear error rather than silently falling back.",
+      "input": "select",
+      "select_options": [
+        "milp",
+        "minlp_scip"
+      ],
+      "default_value": "milp",
       "unit": "none"
     },
     "cop_solver": {

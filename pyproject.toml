@@ -60,6 +60,8 @@ test = [
     "time-machine",
 ]
 dev = ["ruff"]
+scip = ["pyscipopt>=5.0"]
+mqtt = ["aiomqtt>=2.0"]
 
 [build-system]
 requires = ["hatchling"]

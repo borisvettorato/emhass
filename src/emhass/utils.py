@@ -696,6 +696,26 @@ def resolve_min_temperatures(
     return [None if np.isnan(v) else float(v) for v in effective]
 
 
+def pad_temperature_array(values: list, n: int, default: float) -> list[float]:
+    """Extend/truncate a temperature list to length ``n``.
+
+    A non-empty list shorter than ``n`` is extended by repeating its OWN
+    last entry, not ``default`` - the same "a real-but-short list keeps its
+    real bound past its own end" rule as the MILP's own private
+    ``Optimization._pad_temp_array`` (optimization.py is out of scope to
+    import from here - this is the standalone equivalent for callers
+    outside that class, e.g. ``optimization_minlp.py``). ``default`` only
+    stands in for a ``None`` entry inside the list, or for the whole array
+    when ``values`` is empty.
+    """
+    if not values:
+        return [default] * n
+    arr = [default if v is None else float(v) for v in values[:n]]
+    if len(arr) < n:
+        arr = arr + [arr[-1]] * (n - len(arr))
+    return arr
+
+
 def cop_from_tank_temperature(
     tank_temperature: Sequence[float] | np.ndarray,
     carnot_efficiency: float,
@@ -2842,6 +2862,8 @@ _LOAD_PUBLISH_ID_KEYS = (
     "custom_deferrable_state_id",
     "custom_predicted_temperature_id",
     "custom_heating_demand_id",
+    "custom_comfort_target_id",
+    "custom_load_plan_id",
 )
 
 
@@ -2872,6 +2894,25 @@ def _default_load_publish_ids(k: int, temperature_unit: str = "°C") -> dict[str
             "device_class": "energy",
             "unit_of_measurement": "kWh",
             "friendly_name": f"Heating demand {k}",
+        },
+        # Current effective comfort-band minimum for a thermal_battery/thermal_config
+        # room (see command_line._publish_comfort_targets) - published only when that
+        # room has a real room_thermal_schedule.json entry, so a room with no saved
+        # schedule publishes nothing under this id (zero-config unaffected).
+        "custom_comfort_target_id": {
+            "entity_id": f"sensor.comfort_target_heater{k}",
+            "device_class": "temperature",
+            "unit_of_measurement": temperature_unit,
+            "friendly_name": f"Comfort target temperature {k}",
+        },
+        # Next planned run window for a manual/deferrable load (see
+        # command_line._publish_load_plans) - published only for loads with
+        # is_manual_load true.
+        "custom_load_plan_id": {
+            "entity_id": f"sensor.load_plan{k}",
+            "device_class": "enum",
+            "unit_of_measurement": "",
+            "friendly_name": f"Load {k} planned run",
         },
     }
 
@@ -2945,6 +2986,8 @@ async def treat_runtimeparams(
     custom_deferrable_state_id = [ids["custom_deferrable_state_id"] for ids in load_ids]
     custom_predicted_temperature_id = [ids["custom_predicted_temperature_id"] for ids in load_ids]
     custom_heating_demand_id = [ids["custom_heating_demand_id"] for ids in load_ids]
+    custom_comfort_target_id = [ids["custom_comfort_target_id"] for ids in load_ids]
+    custom_load_plan_id = [ids["custom_load_plan_id"] for ids in load_ids]
     default_passed_dict = {
         "custom_pv_forecast_id": {
             "entity_id": "sensor.p_pv_forecast",
@@ -3016,6 +3059,8 @@ async def treat_runtimeparams(
         "custom_deferrable_state_id": custom_deferrable_state_id,
         "custom_predicted_temperature_id": custom_predicted_temperature_id,
         "custom_heating_demand_id": custom_heating_demand_id,
+        "custom_comfort_target_id": custom_comfort_target_id,
+        "custom_load_plan_id": custom_load_plan_id,
         "publish_prefix": "",
     }
     if "passed_data" in params.keys():
@@ -4367,6 +4412,12 @@ async def treat_runtimeparams(
             params["passed_data"]["custom_heating_demand_id"] = runtimeparams[
                 "custom_heating_demand_id"
             ]
+        if "custom_comfort_target_id" in runtimeparams.keys():
+            params["passed_data"]["custom_comfort_target_id"] = runtimeparams[
+                "custom_comfort_target_id"
+            ]
+        if "custom_load_plan_id" in runtimeparams.keys():
+            params["passed_data"]["custom_load_plan_id"] = runtimeparams["custom_load_plan_id"]
 
         # Entity ids end up in a Home Assistant URL path and in a saved file name
         validate_runtime_entity_ids(runtimeparams)

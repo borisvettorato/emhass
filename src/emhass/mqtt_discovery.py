@@ -237,35 +237,28 @@ async def _apply_selection(
     return room_name, day_en
 
 
-#: manual_load_deadline_hour's own "" (unset) convention, mirrored here as a
-#: sentinel OUTSIDE the real 0-23.5 hour range, since an MQTT `number` entity
-#: always shows some number - there is no entity-level "empty" to show
-#: instead. 24.0 ("Geen deadline") is one step past the last real half-hour
-#: (23.5), so it can never be confused with a real deadline choice.
-_NO_DEADLINE_HOUR = 24.0
-
-
 def _deadline_object_id(load_name: str) -> str:
     return f"{_room_slug(load_name)}_deadline_uur"
 
 
 def _deadline_topics(discovery_prefix: str, load_name: str) -> dict[str, str]:
     object_id = _deadline_object_id(load_name)
-    base = f"{discovery_prefix}/number/{_NODE_ID}/{object_id}"
+    base = f"{discovery_prefix}/time/{_NODE_ID}/{object_id}"
     return {"config": f"{base}/config", "state": f"{base}/state", "command": f"{base}/set"}
 
 
 def build_deadline_discovery_payload(load_name: str, topics: dict[str, str]) -> dict:
-    """Discovery payload for one manual load's deadline-hour `number` entity.
+    """Discovery payload for one manual load's deadline-hour `time` entity -
+    a native HH:MM clock picker, not a number slider.
 
     Field names/shape confirmed against
-    https://www.home-assistant.io/integrations/number.mqtt/ : command_topic is
-    required; min/max/step bound the picker to half-hour slots covering a
-    full day plus the _NO_DEADLINE_HOUR sentinel just past the end of it.
-    `object_id` is set explicitly, same reasoning as the comfort-profile
-    payload above: a dashboard referencing this entity (e.g. a "mom's
-    dashboard" card showing the deadline) needs a deterministic entity_id
-    rather than one left to HA's own name-slugging.
+    https://www.home-assistant.io/integrations/time.mqtt/: command_topic and
+    state_topic carry a plain HH:MM[:SS] string; the platform's own picker
+    replaces the min/max/step a `number` entity needed. `object_id` is set
+    explicitly, same reasoning as the comfort-profile payload above, though
+    HA has been observed here to slug the entity_id from `name` instead when
+    the two disagree - confirm the real entity_id with a search rather than
+    assuming this field wins.
     """
     object_id = _deadline_object_id(load_name)
     return {
@@ -274,44 +267,46 @@ def build_deadline_discovery_payload(load_name: str, topics: dict[str, str]) -> 
         "unique_id": f"emhass_{object_id}",
         "command_topic": topics["command"],
         "state_topic": topics["state"],
-        "min": 0.0,
-        "max": _NO_DEADLINE_HOUR,
-        "step": 0.5,
-        "unit_of_measurement": "u",
         "device": _DEVICE_BLOCK,
     }
 
 
 def deadline_entity_id(load_name: str) -> str:
-    """The real number.* entity_id a deadline-hour entity for this load will
+    """The real time.* entity_id a deadline-hour entity for this load will
     have in Home Assistant - mirrors comfort_profile_entity_id, for one-time
     use by whatever builds a dashboard card referencing it."""
-    return f"number.emhass_{_deadline_object_id(load_name)}"
+    return f"time.emhass_{_deadline_object_id(load_name)}"
 
 
-def _hour_to_deadline_str(hour: float) -> str:
-    """A `number` payload (0.0-23.5 in 0.5 steps, or _NO_DEADLINE_HOUR) to the
-    plain "HH:MM" (or "" for no deadline) manual_load_deadline_hour already
-    stores and utils.py's _apply_manual_load_runtime_overrides already reads."""
-    if hour >= _NO_DEADLINE_HOUR:
-        return ""
-    hour = max(0.0, min(hour, 23.5))
-    h = int(hour)
-    m = 30 if (hour - h) >= 0.25 else 0
-    return f"{h:02d}:{m:02d}"
-
-
-def _deadline_str_to_hour(deadline: str) -> float:
-    """The inverse of _hour_to_deadline_str, for publishing a load's current
-    manual_load_deadline_hour as this entity's state."""
+def _deadline_str_to_mqtt_state(deadline: str) -> str:
+    """The plain "HH:MM" manual_load_deadline_hour already stores (or "" for
+    no deadline) to the "HH:MM:00" a `time` entity's state_topic expects. An
+    empty manual_load_deadline_hour publishes "" too: unparseable as a time,
+    it leaves the entity showing no value rather than a misleading sentinel."""
     deadline = (deadline or "").strip()
     if not deadline:
-        return _NO_DEADLINE_HOUR
+        return ""
+    return f"{deadline}:00"
+
+
+def _mqtt_state_to_deadline_str(payload: str) -> str | None:
+    """The inverse of _deadline_str_to_mqtt_state, for an incoming command
+    from the clock picker (HH:MM or HH:MM:SS). None means the payload is not
+    a valid time - ignore it and log a warning, mirroring the previous
+    non-numeric-payload guard."""
+    payload = (payload or "").strip()
+    if not payload:
+        return ""
+    parts = payload.split(":")
+    if len(parts) < 2:
+        return None
     try:
-        h_str, m_str = deadline.split(":", 1)
-        return max(0.0, min(int(h_str) + int(m_str) / 60.0, 23.5))
-    except (ValueError, IndexError):
-        return _NO_DEADLINE_HOUR
+        h, m = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        return None
+    return f"{h:02d}:{m:02d}"
 
 
 def _manual_loads(optim_conf: dict) -> list[tuple[int, str]]:
@@ -330,7 +325,7 @@ def _manual_loads(optim_conf: dict) -> list[tuple[int, str]]:
 def parse_deadline_command_topic(topic: str, discovery_prefix: str) -> str | None:
     """The load-slug this deadline command topic is for, or None if this
     module did not construct it (defensive, mirrors parse_command_topic)."""
-    prefix = f"{discovery_prefix}/number/{_NODE_ID}/"
+    prefix = f"{discovery_prefix}/time/{_NODE_ID}/"
     suffix = "_deadline_uur/set"
     if not (topic.startswith(prefix) and topic.endswith(suffix)):
         return None
@@ -351,7 +346,7 @@ async def publish_deadline_discovery_configs(
         await client.publish(topics["config"], payload=_to_json(payload), retain=True)
         current = manual_deadlines[index] if index < len(manual_deadlines) else ""
         await client.publish(
-            topics["state"], payload=str(_deadline_str_to_hour(current)), retain=True
+            topics["state"], payload=_deadline_str_to_mqtt_state(current), retain=True
         )
         by_slug[_room_slug(load_name)] = (index, load_name)
     logger.info("mqtt_discovery: published %d deadline-hour discovery configs", len(by_slug))
@@ -562,14 +557,12 @@ async def mqtt_discovery_loop(
                     load_slug = parse_deadline_command_topic(topic, discovery_prefix)
                     if load_slug is not None and load_slug in deadline_by_slug:
                         load_index, load_name = deadline_by_slug[load_slug]
-                        try:
-                            hour = float(payload_str)
-                        except ValueError:
+                        deadline_str = _mqtt_state_to_deadline_str(payload_str)
+                        if deadline_str is None:
                             logger.warning(
-                                "mqtt_discovery: ignoring non-numeric deadline payload %r", payload_str
+                                "mqtt_discovery: ignoring unparseable deadline payload %r", payload_str
                             )
                             continue
-                        deadline_str = _hour_to_deadline_str(hour)
                         ok = await update_manual_load_deadline_hour(
                             emhass_conf, logger, load_index, deadline_str
                         )
@@ -577,7 +570,7 @@ async def mqtt_discovery_loop(
                             topics = _deadline_topics(discovery_prefix, load_name)
                             await client.publish(
                                 topics["state"],
-                                payload=str(_deadline_str_to_hour(deadline_str)),
+                                payload=_deadline_str_to_mqtt_state(deadline_str),
                                 retain=True,
                             )
                         continue

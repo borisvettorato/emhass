@@ -9,13 +9,12 @@ import unittest
 from emhass import utils
 from emhass.command_line import _KNOWN_COMFORT_PROFILES
 from emhass.mqtt_discovery import (
-    _NO_DEADLINE_HOUR,
     _apply_selection,
     _current_state_label,
-    _deadline_str_to_hour,
+    _deadline_str_to_mqtt_state,
     _deadline_topics,
-    _hour_to_deadline_str,
     _manual_loads,
+    _mqtt_state_to_deadline_str,
     _program_topics,
     _room_slug,
     _topics,
@@ -200,7 +199,7 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ImportError):
             await mqtt_discovery_loop(input_data_dict, self.emhass_conf, self.logger)
 
-    # ---- manual-load deadline-hour (`number` entity) ----
+    # ---- manual-load deadline-hour (`time` entity) ----
 
     def test_manual_loads_is_generic_over_config(self):
         optim_conf = {
@@ -212,10 +211,10 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
     def test_deadline_topics_shape(self):
         topics = _deadline_topics("homeassistant", "Vaatwasser")
         self.assertEqual(
-            topics["config"], "homeassistant/number/emhass/vaatwasser_deadline_uur/config"
+            topics["config"], "homeassistant/time/emhass/vaatwasser_deadline_uur/config"
         )
         self.assertEqual(
-            topics["command"], "homeassistant/number/emhass/vaatwasser_deadline_uur/set"
+            topics["command"], "homeassistant/time/emhass/vaatwasser_deadline_uur/set"
         )
 
     def test_deadline_discovery_payload_has_required_ha_fields(self):
@@ -223,9 +222,9 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
         payload = build_deadline_discovery_payload("Vaatwasser", topics)
         self.assertEqual(payload["command_topic"], topics["command"])
         self.assertEqual(payload["state_topic"], topics["state"])
-        self.assertEqual(payload["min"], 0.0)
-        self.assertEqual(payload["max"], _NO_DEADLINE_HOUR)
-        self.assertEqual(payload["step"], 0.5)
+        self.assertNotIn("min", payload)
+        self.assertNotIn("max", payload)
+        self.assertNotIn("step", payload)
 
     def test_deadline_discovery_payload_sets_explicit_object_id(self):
         topics = _deadline_topics("homeassistant", "Vaatwasser")
@@ -235,17 +234,19 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
     def test_deadline_entity_id_matches_discovery_object_id(self):
         topics = _deadline_topics("homeassistant", "washing_machine")
         payload = build_deadline_discovery_payload("washing_machine", topics)
-        self.assertEqual(deadline_entity_id("washing_machine"), f"number.emhass_{payload['object_id']}")
+        self.assertEqual(deadline_entity_id("washing_machine"), f"time.emhass_{payload['object_id']}")
 
-    def test_hour_to_deadline_str_round_trip(self):
-        self.assertEqual(_hour_to_deadline_str(18.0), "18:00")
-        self.assertEqual(_hour_to_deadline_str(8.5), "08:30")
-        self.assertEqual(_hour_to_deadline_str(_NO_DEADLINE_HOUR), "")
-        self.assertEqual(_deadline_str_to_hour("18:00"), 18.0)
-        self.assertEqual(_deadline_str_to_hour("08:30"), 8.5)
-        self.assertEqual(_deadline_str_to_hour(""), _NO_DEADLINE_HOUR)
-        # unparsable input falls back to "no deadline" rather than raising
-        self.assertEqual(_deadline_str_to_hour("not a time"), _NO_DEADLINE_HOUR)
+    def test_deadline_str_mqtt_state_round_trip(self):
+        self.assertEqual(_deadline_str_to_mqtt_state("18:00"), "18:00:00")
+        self.assertEqual(_deadline_str_to_mqtt_state("08:30"), "08:30:00")
+        self.assertEqual(_deadline_str_to_mqtt_state(""), "")
+        self.assertEqual(_mqtt_state_to_deadline_str("18:00:00"), "18:00")
+        self.assertEqual(_mqtt_state_to_deadline_str("08:30:00"), "08:30")
+        self.assertEqual(_mqtt_state_to_deadline_str("08:30"), "08:30")
+        self.assertEqual(_mqtt_state_to_deadline_str(""), "")
+        # unparsable input is rejected (None), never silently misread as a time
+        self.assertIsNone(_mqtt_state_to_deadline_str("not a time"))
+        self.assertIsNone(_mqtt_state_to_deadline_str("25:00"))
 
     def test_parse_deadline_command_topic_round_trips(self):
         topics = _deadline_topics("homeassistant", "Vaatwasser")

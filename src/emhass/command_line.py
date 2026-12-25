@@ -6446,6 +6446,12 @@ async def dayahead_forecast_optim(
     if isinstance(df_input_data_dayahead, bool) and not df_input_data_dayahead:
         return False
     room_blind_positions = _build_room_blind_positions(input_data_dict, logger)
+    # Read-only reuse of whatever naive-mpc-optim most recently persisted for
+    # an RC-physics room's own T_mass/T_wall (see _resolve_rc_hidden_state_init's
+    # own docstring) - dayahead-optim never persists its own result back (see
+    # perform_dayahead_forecast_optim's rc_hidden_state_init docstring), so this
+    # is purely a consumer of the rolling MPC loop's own warm-start state.
+    rc_hidden_state_init = await _resolve_rc_hidden_state_init(input_data_dict, logger)
     with stage_timer(input_data_dict["stage_times"], "optim_solve", logger):
         opt = input_data_dict["opt"]
         lock = getattr(opt, "_solve_lock", None)
@@ -6463,6 +6469,7 @@ async def dayahead_forecast_optim(
                     p_pv_plants=input_data_dict.get("p_pv_plants"),
                     pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
                     room_blind_positions=room_blind_positions,
+                    rc_hidden_state_init=rc_hidden_state_init,
                 )
         else:
             opt_res_dayahead = opt.perform_dayahead_forecast_optim(
@@ -6476,6 +6483,7 @@ async def dayahead_forecast_optim(
                 p_pv_plants=input_data_dict.get("p_pv_plants"),
                 pv_plant_inverters=input_data_dict.get("pv_plant_inverters"),
                 room_blind_positions=room_blind_positions,
+                rc_hidden_state_init=rc_hidden_state_init,
             )
     # Save CSV file for publish_data
     if save_data_to_file:
@@ -6639,6 +6647,112 @@ async def _resolve_live_room_start_temperatures(
         )
 
 
+RC_HIDDEN_STATE_MAX_GAP_HOURS = 2.0
+
+
+async def _resolve_rc_hidden_state_init(
+    input_data_dict: dict, logger: logging.Logger
+) -> dict | None:
+    """Warm-start for every RC-physics room's own T_mass/T_wall, read from the
+    previous naive-mpc-optim solve's own _persist_rc_hidden_state - see
+    Optimization._capture_rc_hidden_state and perform_optimization's own
+    rc_hidden_state_init docstring for why these two states need it: unlike
+    T_air there is no sensor for them, and their own time constants run to
+    days, so resetting them to start_temperature every call (today's
+    behaviour before this existed) throws away real information a
+    warm-started value would carry forward.
+
+    A room with no persisted entry, or one older than
+    RC_HIDDEN_STATE_MAX_GAP_HOURS (EMHASS restart, a missed cycle, first-ever
+    run), is left out of the returned dict entirely - the dispatch
+    functions' own fallback (reset to start_temperature) applies exactly as
+    before this existed. Never raises.
+    """
+    optim_conf = input_data_dict["params"]["optim_conf"]
+    def_load_config = optim_conf.get("def_load_config") or []
+    rc_room_names = {
+        k: str(entry["thermal_battery"].get("name", "")).strip()
+        for k, entry in enumerate(def_load_config)
+        if isinstance(entry, dict)
+        and isinstance(entry.get("thermal_battery"), dict)
+        and entry["thermal_battery"].get("rc_physics_dispatch")
+    }
+    if not rc_room_names:
+        return None
+    emhass_conf = input_data_dict["emhass_conf"]
+    persisted = await load_json_blob(emhass_conf, "rc_hidden_state.json", logger, default={})
+    if not persisted:
+        return None
+    now = datetime.now(UTC)
+    result: dict = {}
+    for k, name in rc_room_names.items():
+        entry = persisted.get(name)
+        if not entry:
+            continue
+        try:
+            mass, wall = float(entry["mass"]), float(entry["wall"])
+            age_hours = (now - datetime.fromisoformat(entry["timestamp"])).total_seconds() / 3600.0
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                "naive-mpc-optim: rc_hidden_state.json entry for room '%s' is malformed; "
+                "resetting T_mass/T_wall to start_temperature",
+                name,
+            )
+            continue
+        if age_hours > RC_HIDDEN_STATE_MAX_GAP_HOURS:
+            logger.info(
+                "naive-mpc-optim: persisted T_mass/T_wall for room '%s' is %.1fh old "
+                "(> %.1fh); resetting to start_temperature instead",
+                name,
+                age_hours,
+                RC_HIDDEN_STATE_MAX_GAP_HOURS,
+            )
+            continue
+        result[k] = {"mass": mass, "wall": wall}
+        logger.info(
+            "naive-mpc-optim: warm-starting room '%s' T_mass=%.2f T_wall=%.2f "
+            "from the previous solve",
+            name,
+            mass,
+            wall,
+        )
+    return result or None
+
+
+async def _persist_rc_hidden_state(input_data_dict: dict, opt, logger: logging.Logger) -> None:
+    """Write this solve's _capture_rc_hidden_state result
+    (opt.rc_hidden_state_result) out to rc_hidden_state.json, keyed by room
+    name, for the next naive-mpc-optim tick's _resolve_rc_hidden_state_init
+    to warm-start from. A room this solve didn't produce a value for
+    (infeasible, or not dispatched as RC-physics this call) simply keeps
+    whatever was already persisted for it rather than being overwritten with
+    nothing. Never raises - a save failure only costs the next tick's
+    warm-start, not this one's result.
+    """
+    result = getattr(opt, "rc_hidden_state_result", None)
+    if not result:
+        return
+    optim_conf = input_data_dict["params"]["optim_conf"]
+    def_load_config = optim_conf.get("def_load_config") or []
+    emhass_conf = input_data_dict["emhass_conf"]
+    persisted = await load_json_blob(emhass_conf, "rc_hidden_state.json", logger, default={})
+    now_iso = datetime.now(UTC).isoformat()
+    changed = False
+    for k, state in result.items():
+        if k >= len(def_load_config) or not isinstance(def_load_config[k], dict):
+            continue
+        thermal_battery = def_load_config[k].get("thermal_battery")
+        if not isinstance(thermal_battery, dict):
+            continue
+        name = str(thermal_battery.get("name", "")).strip()
+        if not name:
+            continue
+        persisted[name] = {"mass": state["mass"], "wall": state["wall"], "timestamp": now_iso}
+        changed = True
+    if changed:
+        await save_json_blob(emhass_conf, "rc_hidden_state.json", persisted, logger)
+
+
 async def naive_mpc_optim(
     input_data_dict: dict,
     logger: logging.Logger,
@@ -6664,6 +6778,7 @@ async def naive_mpc_optim(
     await _apply_manual_load_runtime_overrides(input_data_dict, logger)
     await _resolve_live_soc_init(input_data_dict, logger)
     await _resolve_live_room_start_temperatures(input_data_dict, logger)
+    rc_hidden_state_init = await _resolve_rc_hidden_state_init(input_data_dict, logger)
     logger.info("Performing naive MPC optimization")
     # Prepare forecast data with costs, prices, outdoor temp, and GHI (with resolution warning)
     with stage_timer(input_data_dict["stage_times"], "price_prep", logger):
@@ -6758,6 +6873,7 @@ async def naive_mpc_optim(
                     battery_discharge_availability=battery_discharge_availability,
                     soc_floor=soc_floor,
                     room_blind_positions=room_blind_positions,
+                    rc_hidden_state_init=rc_hidden_state_init,
                     **first_step_kwargs,
                 )
         else:
@@ -6787,8 +6903,10 @@ async def naive_mpc_optim(
                 battery_discharge_availability=battery_discharge_availability,
                 soc_floor=soc_floor,
                 room_blind_positions=room_blind_positions,
+                rc_hidden_state_init=rc_hidden_state_init,
                 **first_step_kwargs,
             )
+    await _persist_rc_hidden_state(input_data_dict, opt, logger)
     _check_first_step_not_expired(first_time_step_effective_time)
     # Save CSV file for publish_data
     if save_data_to_file:

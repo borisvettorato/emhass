@@ -31,11 +31,13 @@ from emhass.command_line import (
     _get_closest_index,
     _label_day_profile,
     _load_opt_res_latest,
+    _persist_rc_hidden_state,
     _prepare_dayahead_optim,
     _publish_and_update_freq,
     _publish_from_saved_entities,
     _resolve_live_room_start_temperatures,
     _resolve_live_soc_init,
+    _resolve_rc_hidden_state_init,
     adjust_pv_forecast,
     continual_publish,
     dayahead_forecast_optim,
@@ -57,6 +59,7 @@ from emhass.command_line import (
     weather_forecast_cache,
 )
 from emhass.forecast import Forecast
+from emhass.persistence import load_json_blob, save_json_blob
 from tests.fixture_clock import FIXTURE_NOW, fixture_clock
 from tests.http_test_server import HttpTestServer
 
@@ -1302,6 +1305,113 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         await _resolve_live_room_start_temperatures(input_data_dict, logger)
         self.assertEqual(thermal_battery["start_temperature"], 21.0)
         rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_rc_hidden_state_init_uses_fresh_persisted_entry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = {"data_path": pathlib.Path(tmpdir)}
+            fresh = datetime.now(UTC).isoformat()
+            await save_json_blob(
+                conf,
+                "rc_hidden_state.json",
+                {"Woonkamer": {"mass": 20.1, "wall": 18.4, "timestamp": fresh}},
+                logger,
+            )
+            input_data_dict = {
+                "emhass_conf": conf,
+                "params": {
+                    "optim_conf": {
+                        "def_load_config": [
+                            {
+                                "thermal_battery": {
+                                    "name": "Woonkamer",
+                                    "rc_physics_dispatch": {"params": {"tau_emit_h": 2.0}},
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+            result = await _resolve_rc_hidden_state_init(input_data_dict, logger)
+            self.assertEqual(result, {0: {"mass": 20.1, "wall": 18.4}})
+
+    async def test_resolve_rc_hidden_state_init_skips_stale_entry(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = {"data_path": pathlib.Path(tmpdir)}
+            stale = (datetime.now(UTC) - timedelta(hours=5)).isoformat()
+            await save_json_blob(
+                conf,
+                "rc_hidden_state.json",
+                {"Woonkamer": {"mass": 20.1, "wall": 18.4, "timestamp": stale}},
+                logger,
+            )
+            input_data_dict = {
+                "emhass_conf": conf,
+                "params": {
+                    "optim_conf": {
+                        "def_load_config": [
+                            {
+                                "thermal_battery": {
+                                    "name": "Woonkamer",
+                                    "rc_physics_dispatch": {"params": {"tau_emit_h": 2.0}},
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+            result = await _resolve_rc_hidden_state_init(input_data_dict, logger)
+            self.assertIsNone(result)
+
+    async def test_resolve_rc_hidden_state_init_none_when_no_rc_rooms(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = {"data_path": pathlib.Path(tmpdir)}
+            input_data_dict = {
+                "emhass_conf": conf,
+                "params": {
+                    "optim_conf": {"def_load_config": [{"thermal_battery": {"name": "Woonkamer"}}]}
+                },
+            }
+            result = await _resolve_rc_hidden_state_init(input_data_dict, logger)
+            self.assertIsNone(result)
+
+    async def test_persist_rc_hidden_state_writes_keyed_by_room_name(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = {"data_path": pathlib.Path(tmpdir)}
+            input_data_dict = {
+                "emhass_conf": conf,
+                "params": {
+                    "optim_conf": {
+                        "def_load_config": [
+                            {
+                                "thermal_battery": {
+                                    "name": "Woonkamer",
+                                    "rc_physics_dispatch": {"params": {"tau_emit_h": 2.0}},
+                                }
+                            }
+                        ]
+                    }
+                },
+            }
+            opt = Mock()
+            opt.rc_hidden_state_result = {0: {"mass": 21.3, "wall": 17.9}}
+            await _persist_rc_hidden_state(input_data_dict, opt, logger)
+            saved = await load_json_blob(conf, "rc_hidden_state.json", logger, default={})
+            self.assertIn("Woonkamer", saved)
+            self.assertEqual(saved["Woonkamer"]["mass"], 21.3)
+            self.assertEqual(saved["Woonkamer"]["wall"], 17.9)
+            self.assertIn("timestamp", saved["Woonkamer"])
+
+    async def test_persist_rc_hidden_state_noop_without_result(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            conf = {"data_path": pathlib.Path(tmpdir)}
+            input_data_dict = {
+                "emhass_conf": conf,
+                "params": {"optim_conf": {"def_load_config": []}},
+            }
+            opt = Mock()
+            opt.rc_hidden_state_result = {}
+            await _persist_rc_hidden_state(input_data_dict, opt, logger)
+            self.assertFalse((pathlib.Path(tmpdir) / "rc_hidden_state.json").exists())
 
     async def test_forecast_model_predict_with_model_trained_on_another_sensor(self):
         # A model fitted on the stock sensor, then predicted after var_model switched to a

@@ -9069,7 +9069,7 @@ class Optimization:
     def _add_rc_physics_dispatch_constraints(
         self, constraints, k, hc, data_opt, def_init_temp, duty_expr,
         room_blind_positions=None, room_opening_open=None, room_door_open=None,
-        coupling_flow_vars=None,
+        coupling_flow_vars=None, rc_hidden_state_init=None,
     ):
         """Dispatch equation for a room dispatched via
         heatpump_dispatch_model=rc_model with a fitted RC-physics model
@@ -9215,9 +9215,18 @@ class Optimization:
         T_wall = cp.Variable(n, name=f"rc_wall_{k}")
         Q_emit = cp.Variable(n, name=f"rc_qemit_{k}")
         constraints.append(T_air[0] == start_temperature)
-        constraints.append(T_mass[0] == start_temperature)
-        constraints.append(T_wall[0] == start_temperature)
+        # See _add_rc_physics_dispatch_milp_constraints's own comment: T_mass/
+        # T_wall are warm-started from the previous solve's own
+        # _capture_rc_hidden_state when rc_hidden_state_init has a recent
+        # enough entry, falling back to start_temperature otherwise.
+        hidden_init_k = (rc_hidden_state_init or {}).get(k) or {}
+        mass_init = hidden_init_k.get("mass")
+        wall_init = hidden_init_k.get("wall")
+        constraints.append(T_mass[0] == (float(mass_init) if mass_init is not None else start_temperature))
+        constraints.append(T_wall[0] == (float(wall_init) if wall_init is not None else start_temperature))
         constraints.append(Q_emit[0] == 0.0)
+        self._rc_hidden_vars = getattr(self, "_rc_hidden_vars", {})
+        self._rc_hidden_vars[k] = {"mass": T_mass, "wall": T_wall}
 
         emit_alpha = float(np.clip(self.time_step / max(tau_emit, 1e-6), 0.0, 1.0))
         mass_alpha = float(np.clip(self.time_step / max(mass_tau, 1e-6), 0.0, 1.0))
@@ -9294,6 +9303,7 @@ class Optimization:
     def _add_rc_physics_dispatch_milp_constraints(
         self, constraints, k, hc, data_opt, def_init_temp,
         room_blind_positions=None, room_opening_open=None, room_door_open=None,
+        rc_hidden_state_init=None,
     ):
         """RC-physics dispatch for a room dispatched via
         heatpump_dispatch_model=rc_model whose resolved heat pump unit
@@ -9516,9 +9526,22 @@ class Optimization:
         T_wall = cp.Variable(n, name=f"rc_wall_{k}")
         Q_emit = cp.Variable(n, name=f"rc_qemit_{k}")
         constraints.append(T_air[0] == start_temperature)
-        constraints.append(T_mass[0] == start_temperature)
-        constraints.append(T_wall[0] == start_temperature)
+        # T_mass/T_wall have no sensor of their own (unlike T_air) and their
+        # own time constants run to days, not minutes - resetting them to
+        # start_temperature every dispatch call throws away real information
+        # a warm-started value carries forward. rc_hidden_state_init (set by
+        # command_line._resolve_rc_hidden_state_init from the previous
+        # naive-mpc-optim solve's own _capture_rc_hidden_state, when recent
+        # enough) overrides that reset; falls back to start_temperature
+        # (today's behaviour) when absent/stale/first run.
+        hidden_init_k = (rc_hidden_state_init or {}).get(k) or {}
+        mass_init = hidden_init_k.get("mass")
+        wall_init = hidden_init_k.get("wall")
+        constraints.append(T_mass[0] == (float(mass_init) if mass_init is not None else start_temperature))
+        constraints.append(T_wall[0] == (float(wall_init) if wall_init is not None else start_temperature))
         constraints.append(Q_emit[0] == 0.0)
+        self._rc_hidden_vars = getattr(self, "_rc_hidden_vars", {})
+        self._rc_hidden_vars[k] = {"mass": T_mass, "wall": T_wall}
 
         emit_alpha = float(np.clip(self.time_step / max(tau_emit, 1e-6), 0.0, 1.0))
         mass_alpha = float(np.clip(self.time_step / max(mass_tau, 1e-6), 0.0, 1.0))
@@ -12107,6 +12130,7 @@ class Optimization:
         min_power_of_deferrable_loads,
         p_load,
         room_blind_positions=None,
+        rc_hidden_state_init=None,
     ):
         """Master helper for all deferrable load constraints (Vectorized)."""
         p_deferrable = self.vars["p_deferrable"]
@@ -12295,6 +12319,7 @@ class Optimization:
                         ) = self._add_rc_physics_dispatch_milp_constraints(
                             constraints, k, hc_k, data_opt, def_init_temp,
                             room_blind_positions=room_blind_positions,
+                            rc_hidden_state_init=rc_hidden_state_init,
                         )
                         supply_temp_targets[k] = supply_temp_var
                     else:
@@ -12303,6 +12328,7 @@ class Optimization:
                                 constraints, k, hc_k, data_opt, def_init_temp,
                                 aggregate_duty_expr,
                                 room_blind_positions=room_blind_positions,
+                                rc_hidden_state_init=rc_hidden_state_init,
                             )
                         )
                 else:
@@ -13538,6 +13564,7 @@ class Optimization:
         def_previous_power_valid: list | None = None,
         first_time_step_effective_time: str | None = None,
         first_time_step_elapsed_import: float | None = None,
+        rc_hidden_state_init: dict | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform the actual optimization using Convex Programming (CVXPY).
@@ -13590,6 +13617,13 @@ class Optimization:
         multiplies with ``battery_availability``. ``None`` (the default) changes
         nothing.
 
+        ``rc_hidden_state_init`` (see _capture_rc_hidden_state) warm-starts an
+        RC-physics room's unmeasurable T_mass/T_wall states from the previous
+        naive-mpc-optim solve instead of resetting them to start_temperature -
+        a dict keyed by that room's deferrable-load index, each value
+        ``{"mass": float, "wall": float}``. ``None`` (the default) keeps
+        today's reset-to-start_temperature behaviour for every room.
+
         ``soc_floor`` (see _soc_floor_energy) is a soft per-step minimum SoC for
         each battery: every Wh the plan stays under it is priced at
         SOC_FLOOR_SHORTFALL_PENALTY_FACTOR, so it holds whenever it can and the
@@ -13633,6 +13667,7 @@ class Optimization:
                 first_time_step_elapsed_import=first_time_step_elapsed_import,
                 def_previous_power=def_previous_power,
                 def_previous_power_valid=def_previous_power_valid,
+                rc_hidden_state_init=rc_hidden_state_init,
             )
 
     def _surplus_is_generation(self, p_pv) -> bool:
@@ -13683,6 +13718,7 @@ class Optimization:
         first_time_step_elapsed_import: float | None = None,
         def_previous_power: list | None = None,
         def_previous_power_valid: list | None = None,
+        rc_hidden_state_init: dict | None = None,
     ) -> pd.DataFrame:
         """Called under perform_optimization's lock. Delegates straight to
         _perform_optimization_core UNLESS heatpump_dispatch_model is set to
@@ -13738,6 +13774,7 @@ class Optimization:
             "first_time_step_elapsed_import": first_time_step_elapsed_import,
             "def_previous_power": def_previous_power,
             "def_previous_power_valid": def_previous_power_valid,
+            "rc_hidden_state_init": rc_hidden_state_init,
         }
         if not sl_rooms and not rc_rooms:
             return self._perform_optimization_core(
@@ -13818,6 +13855,39 @@ class Optimization:
                     required_len,
                     tuple(sorted(rc.get("params", {}).items())),
                 )
+
+    def _capture_rc_hidden_state(self, rc_rooms: dict[int, dict]) -> None:
+        """Snapshot every RC-physics-flagged room's just-solved T_mass/T_wall
+        at index 1 (one timestep ahead of this solve's own start - "now" by
+        the time the next naive-mpc-optim tick runs) into
+        self.rc_hidden_state_result, for command_line._persist_rc_hidden_state
+        to write out as that tick's warm-start for the one after it.
+
+        Index 1, not 0: index 0 is this solve's OWN start (today's
+        start_temperature or an earlier warm-start, already known); index 1
+        is this solve's first genuine prediction, the best available estimate
+        of these unmeasurable states one tick from now. Only set when the
+        room's variables exist (_add_rc_physics_dispatch_(milp_)constraints
+        ran this solve) and solved to a real value (skipped on an infeasible/
+        unsolved problem) - command_line's own persistence is additive, so a
+        room missing here simply keeps its previously persisted value (or
+        None, pre-first-solve) rather than being overwritten with nothing.
+        """
+        self.rc_hidden_state_result = getattr(self, "rc_hidden_state_result", {}) or {}
+        hidden_vars = getattr(self, "_rc_hidden_vars", {}) or {}
+        for k in rc_rooms:
+            pair = hidden_vars.get(k)
+            if not pair:
+                continue
+            mass_var, wall_var = pair.get("mass"), pair.get("wall")
+            mass_val = getattr(mass_var, "value", None)
+            wall_val = getattr(wall_var, "value", None)
+            if mass_val is None or wall_val is None or len(mass_val) < 2 or len(wall_val) < 2:
+                continue
+            self.rc_hidden_state_result[k] = {
+                "mass": float(mass_val[1]),
+                "wall": float(wall_val[1]),
+            }
 
     def _perform_two_pass_optimization(
         self, sl_rooms: dict[int, dict], rc_rooms: dict[int, dict], data_opt, p_pv, p_load,
@@ -13904,6 +13974,7 @@ class Optimization:
         )
         self._capture_self_learning_reference(sl_rooms, required_len)
         self._capture_rc_physics_reference(rc_rooms, required_len)
+        self._capture_rc_hidden_state(rc_rooms)
         self._sl_cache_solve_count = getattr(self, "_sl_cache_solve_count", 0) + 1
         return final_res
 
@@ -13942,6 +14013,7 @@ class Optimization:
         first_time_step_elapsed_import: float | None = None,
         def_previous_power: list | None = None,
         def_previous_power_valid: list | None = None,
+        rc_hidden_state_init: dict | None = None,
     ) -> pd.DataFrame:
         self._set_shortened_step(
             data_opt,
@@ -15522,6 +15594,7 @@ class Optimization:
                     min_power_of_deferrable_loads,
                     p_load_gains,
                     room_blind_positions=room_blind_positions,
+                    rc_hidden_state_init=rc_hidden_state_init,
                 )
             )
 
@@ -16052,6 +16125,7 @@ class Optimization:
                         min_power_of_deferrable_loads,
                         p_load_gains,
                         room_blind_positions=room_blind_positions,
+                        rc_hidden_state_init=rc_hidden_state_init,
                     )
                 )
 
@@ -16305,6 +16379,7 @@ class Optimization:
         p_pv_plants: pd.DataFrame | None = None,
         pv_plant_inverters: list | None = None,
         room_blind_positions: list | None = None,
+        rc_hidden_state_init: dict | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform a day-ahead optimization task using real forecast data. \
@@ -16355,6 +16430,16 @@ class Optimization:
             to build the PV of each inverter. ``None`` (the default) is right at one \
             inverter.
         :type pv_plant_inverters: list, optional
+        :param rc_hidden_state_init: Optional warm-start for an RC-physics room's
+            own unmeasurable T_mass/T_wall states (see
+            Optimization.perform_optimization's own docstring and
+            _capture_rc_hidden_state) - typically whatever naive-mpc-optim most
+            recently persisted (command_line._resolve_rc_hidden_state_init),
+            since a day-ahead run never persists its own result back (its
+            horizon is far less current than the rolling MPC loop's). ``None``
+            (the default) resets those states to start_temperature, as before
+            this parameter existed.
+        :type rc_hidden_state_init: dict, optional
         :return: opt_res: A DataFrame containing the optimization results
         :rtype: pandas.DataFrame
 
@@ -16382,6 +16467,7 @@ class Optimization:
             p_pv_plants=p_pv_plants,
             pv_plant_inverters=pv_plant_inverters,
             room_blind_positions=room_blind_positions,
+            rc_hidden_state_init=rc_hidden_state_init,
         )
         return self.opt_res
 
@@ -16414,6 +16500,7 @@ class Optimization:
         room_blind_positions: list | None = None,
         first_time_step_effective_time: str | None = None,
         first_time_step_elapsed_import: float | None = None,
+        rc_hidden_state_init: dict | None = None,
     ) -> pd.DataFrame:
         r"""
         Perform a naive approach to a Model Predictive Control (MPC). \
@@ -16639,6 +16726,7 @@ class Optimization:
             room_blind_positions=room_blind_positions,
             first_time_step_effective_time=first_time_step_effective_time,
             first_time_step_elapsed_import=first_time_step_elapsed_import,
+            rc_hidden_state_init=rc_hidden_state_init,
         )
         return self.opt_res
 

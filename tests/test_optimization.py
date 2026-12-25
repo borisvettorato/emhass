@@ -20039,6 +20039,148 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         # otherwise every assertion above would pass vacuously at all-zeros.
         self.assertTrue(np.any(heat_on > 0.5))
 
+    def test_rc_hidden_state_captured_and_warm_started(self):
+        """_capture_rc_hidden_state (called after perform_optimization's own
+        two-pass solve) should snapshot T_mass/T_wall at index 1 into
+        opt.rc_hidden_state_result; passing that forward as the next solve's
+        own rc_hidden_state_init should then override T_mass[0]/T_wall[0] to
+        exactly those values instead of resetting to start_temperature -
+        while T_air[0] (which has its own live sensor and is never part of
+        rc_hidden_state_init) stays pinned to start_temperature regardless.
+        Same fixture shape as test_rc_physics_weather_curve_milp_matches_
+        independent_simulation, trimmed to a short horizon since this test
+        checks the warm-start plumbing, not the physics match.
+        """
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        n = 48
+        outdoor_temps = np.full(n, 5.0)
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update(
+            {
+                "tau_emit_h": 2.0,
+                "emit_gain_per_h": 0.1,
+                "ua_base_per_h": 0.08,
+                "ua_wind_per_h_per_speed": 0.0,
+                "ua_wind_sin_per_h_per_speed": 0.0,
+                "ua_wind_cos_per_h_per_speed": 0.0,
+                "mass_tau_h": 8.0,
+                "mass_gain_per_h": 0.05,
+                "wall_tau_h": 2.0,
+                "wall_solar_gain_c": 0.0,
+                "wall_to_mass_weight": 0.0,
+                "window_solar_radiative_fraction": 0.0,
+                "solar_gain_c_per_h": 0.0,
+                "solar_alt_sin_gain_c_per_h": 0.0,
+                "solar_alt_cos_gain_c_per_h": 0.0,
+                "solar_az_sin_gain_c_per_h": 0.0,
+                "solar_az_cos_gain_c_per_h": 0.0,
+                "bias_c_per_h": 0.0,
+                "door_open_extra_loss_per_h": 0.0,
+                "carnot_efficiency": 0.45,
+                "emitter_power_scale_w": 100.0,
+                "cop_sensitivity": 0.15,
+                "boiler_efficiency": 1.0,
+            }
+        )
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+
+        def _build_thermal_config():
+            return {
+                "rc_physics_dispatch": {"params": rc_params},
+                "supply_temp_is_decision_variable": True,
+                "heating_curve": heating_curve,
+                "heatpump_group_member": True,
+                "start_temperature": 19.0,
+                "supply_temperature": 35.0,
+                "volume": 15.0,
+                "min_temperatures": [None] + [17.0] * (n - 1),
+                "max_temperatures": [None] + [24.0] * (n - 1),
+                "u_value": 0.5,
+                "envelope_area": 40.0,
+                "ventilation_rate": 0.5,
+                "heated_volume": 15.0,
+                "indoor_target_temperature": 20.0,
+                "sense": "heat",
+            }
+
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 60
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": _build_thermal_config()}]
+
+        df = self.prepare_forecast_data()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+
+        # --- Pass 1: no rc_hidden_state_init - capture should populate from
+        # this solve's own T_mass[1]/T_wall[1]. ---
+        opt1 = self.create_optimization()
+        opt1._rc_reference_trajectories = {0: np.full(n, 19.0)}
+        opt1._rc_reference_signature = {0: (n, tuple(sorted(rc_params.items())))}
+        opt1._sl_cache_solve_count = 0
+        opt1._sl_last_solve_status = "optimal"
+        unit_load_cost = df[opt1.var_load_cost].values
+        unit_prod_price = df[opt1.var_prod_price].values
+        opt1.perform_optimization(df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price)
+        self.assertIn(opt1.optim_status, ("Optimal", "Optimal (Relaxed)", "Optimal (Incumbent)"))
+        by_name_1 = {v.name(): v for v in opt1.prob.variables()}
+        mass_1 = np.asarray(by_name_1["rc_mass_0"].value, dtype=float)
+        wall_1 = np.asarray(by_name_1["rc_wall_0"].value, dtype=float)
+        self.assertIn(0, opt1.rc_hidden_state_result)
+        self.assertAlmostEqual(opt1.rc_hidden_state_result[0]["mass"], mass_1[1], places=4)
+        self.assertAlmostEqual(opt1.rc_hidden_state_result[0]["wall"], wall_1[1], places=4)
+
+        # --- Pass 2: feed back a warm-start a few degrees off
+        # start_temperature=19.0 - clearly distinguishable, but still mild
+        # enough (mass_gain_per_h=0.05 couples T_mass into T_air) to stay
+        # feasible against this fixture's comfort band, unlike a wildly
+        # unrealistic value (triggered real infeasibility in an earlier
+        # version of this test). ---
+        self.optim_conf["def_load_config"] = [{"thermal_battery": _build_thermal_config()}]
+        opt2 = self.create_optimization()
+        opt2._rc_reference_trajectories = {0: np.full(n, 19.0)}
+        opt2._rc_reference_signature = {0: (n, tuple(sorted(rc_params.items())))}
+        opt2._sl_cache_solve_count = 0
+        opt2._sl_last_solve_status = "optimal"
+        opt2.perform_optimization(
+            df,
+            np.zeros(n),
+            np.full(n, 200.0),
+            unit_load_cost,
+            unit_prod_price,
+            rc_hidden_state_init={0: {"mass": 22.0, "wall": 16.0}},
+        )
+        self.assertIn(opt2.optim_status, ("Optimal", "Optimal (Relaxed)", "Optimal (Incumbent)"))
+        by_name_2 = {v.name(): v for v in opt2.prob.variables()}
+        self.assertAlmostEqual(float(by_name_2["rc_mass_0"].value[0]), 22.0, places=4)
+        self.assertAlmostEqual(float(by_name_2["rc_wall_0"].value[0]), 16.0, places=4)
+        # T_air is unaffected - it has its own live sensor (command_line.
+        # _resolve_live_room_start_temperatures) and is never part of
+        # rc_hidden_state_init.
+        self.assertAlmostEqual(float(by_name_2["rc_air_0"].value[0]), 19.0, places=4)
+
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )

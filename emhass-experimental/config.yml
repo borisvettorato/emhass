@@ -1,7 +1,7 @@
 name: EMHASS-experimental
 description: Energy Management for Home Assistant (phase1-upstream-base branch - shadow test)
 url: https://github.com/borisvettorato/emhass/tree/phase1-upstream-base
-version: sha-b9b3d0e
+version: sha-cd26265
 slug: emhass-experimental
 arch:
   - aarch64

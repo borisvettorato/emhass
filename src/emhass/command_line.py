@@ -10328,6 +10328,7 @@ async def _resolve_load_profiles(
 
     is_manual_load = optim_conf.get("is_manual_load", []) or []
     program_select_sensors = retrieve_hass_conf.get("manual_load_program_select_sensor", []) or []
+    ready_sensors = retrieve_hass_conf.get("manual_load_ready_sensor", []) or []
 
     all_states = None  # fetched lazily, once, only if a device is actually configured
     for k, device in enumerate(devices):
@@ -10335,6 +10336,33 @@ async def _resolve_load_profiles(
         if not device or not _is_enabled(k):
             continue
         try:
+            # A manual load that isn't "ready" must not resolve to a forced
+            # sequence: _add_deferrable_load_constraints places a sequence
+            # load's power pattern exactly once regardless of
+            # operating_hours (meaningless for a sequence load, #887) - the
+            # only thing that actually keeps it out of this cycle's plan is
+            # never overwriting nominal_power_of_deferrable_loads[k] into a
+            # list in the first place. Leaves the flat scalar untouched, so
+            # the load falls through to the standard (non-sequence) path,
+            # where _apply_manual_load_runtime_overrides's operating_hours=0
+            # already means "optional". Does not know about an in-progress
+            # commitment (that check lives in _apply_manual_load_runtime_
+            # overrides, which runs later and has no visibility here) - a
+            # load committed mid-cycle whose ready toggle flips off before
+            # the next refresh keeps its already-resolved sequence from the
+            # prior cycle's optim_conf, since this function only mutates
+            # the current cycle's in-memory copy.
+            if k < len(is_manual_load) and is_manual_load[k]:
+                ready_sensor = str(ready_sensors[k]).strip() if k < len(ready_sensors) else ""
+                if ready_sensor and await rh.get_current_state(ready_sensor) != 1.0:
+                    logger.debug(
+                        "Load %d ('%s'): manual load not ready (%s), skipping WashData "
+                        "sequence resolution this cycle",
+                        k,
+                        device,
+                        ready_sensor,
+                    )
+                    continue
             if all_states is None:
                 all_states = await rh.get_all_states()
             prefix = f"sensor.{device}_profiel_"

@@ -37,6 +37,7 @@ from emhass.command_line import (
     _publish_from_saved_entities,
     _resolve_live_room_start_temperatures,
     _resolve_live_soc_init,
+    _resolve_load_profiles,
     _resolve_rc_hidden_state_init,
     adjust_pv_forecast,
     continual_publish,
@@ -1304,6 +1305,134 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         }
         await _resolve_live_room_start_temperatures(input_data_dict, logger)
         self.assertEqual(thermal_battery["start_temperature"], 21.0)
+        rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_load_profiles_skips_when_manual_load_not_ready(self):
+        rh = Mock()
+        rh.get_all_states = AsyncMock(
+            return_value=[
+                {
+                    "entity_id": "sensor.wasmachine_profiel_katoen_40_aantal",
+                    "state": "5",
+                    "attributes": {
+                        "power_profile": [1000.0, 2000.0],
+                        "power_profile_interval_min": 15,
+                    },
+                }
+            ]
+        )
+        rh.get_current_state = AsyncMock(return_value=0.0)  # ready_sensor off
+        optim_conf = {
+            "load_washdata_device": ["wasmachine"],
+            "load_washdata_enabled": [True],
+            "is_manual_load": [True],
+            "nominal_power_of_deferrable_loads": [2200.0],
+            "operating_hours_of_each_deferrable_load": [4],
+            "load_dispatch_mode": ["hours"],
+        }
+        params_optim_conf = {
+            "nominal_power_of_deferrable_loads": [2200.0],
+            "operating_hours_of_each_deferrable_load": [4],
+            "load_dispatch_mode": ["hours"],
+        }
+        retrieve_hass_conf = {
+            "optimization_time_step": 15,
+            "manual_load_program_select_sensor": [""],
+            "manual_load_ready_sensor": ["input_boolean.wasmachine_klaar_om_te_plannen"],
+        }
+        await _resolve_load_profiles(
+            rh, optim_conf, params_optim_conf, retrieve_hass_conf, {}, logger
+        )
+        # Not ready: the flat scalar must never be overwritten into a forced sequence.
+        self.assertEqual(optim_conf["nominal_power_of_deferrable_loads"][0], 2200.0)
+        self.assertEqual(optim_conf["operating_hours_of_each_deferrable_load"][0], 4)
+        self.assertEqual(params_optim_conf["nominal_power_of_deferrable_loads"][0], 2200.0)
+        rh.get_current_state.assert_awaited_once_with(
+            "input_boolean.wasmachine_klaar_om_te_plannen"
+        )
+        rh.get_all_states.assert_not_awaited()
+
+    async def test_resolve_load_profiles_resolves_when_manual_load_ready(self):
+        rh = Mock()
+        rh.get_all_states = AsyncMock(
+            return_value=[
+                {
+                    "entity_id": "sensor.wasmachine_profiel_katoen_40_aantal",
+                    "state": "5",
+                    "attributes": {
+                        "power_profile": [1000.0, 2000.0],
+                        "power_profile_interval_min": 15,
+                    },
+                }
+            ]
+        )
+        rh.get_current_state = AsyncMock(return_value=1.0)  # ready_sensor on
+        optim_conf = {
+            "load_washdata_device": ["wasmachine"],
+            "load_washdata_enabled": [True],
+            "is_manual_load": [True],
+            "nominal_power_of_deferrable_loads": [2200.0],
+            "operating_hours_of_each_deferrable_load": [4],
+            "load_dispatch_mode": ["hours"],
+        }
+        params_optim_conf = {
+            "nominal_power_of_deferrable_loads": [2200.0],
+            "operating_hours_of_each_deferrable_load": [4],
+            "load_dispatch_mode": ["hours"],
+        }
+        retrieve_hass_conf = {
+            "optimization_time_step": 15,
+            "manual_load_program_select_sensor": [""],
+            "manual_load_ready_sensor": ["input_boolean.wasmachine_klaar_om_te_plannen"],
+        }
+        await _resolve_load_profiles(
+            rh, optim_conf, params_optim_conf, retrieve_hass_conf, {}, logger
+        )
+        self.assertEqual(optim_conf["nominal_power_of_deferrable_loads"][0], [1000.0, 2000.0])
+        self.assertEqual(optim_conf["operating_hours_of_each_deferrable_load"][0], 2)
+        self.assertEqual(optim_conf["load_dispatch_mode"][0], "program")
+        # Both optim_conf copies (solver cache key and runtime overrides) are kept in sync.
+        self.assertEqual(params_optim_conf["nominal_power_of_deferrable_loads"][0], [1000.0, 2000.0])
+
+    async def test_resolve_load_profiles_ignores_ready_sensor_for_non_manual_load(self):
+        rh = Mock()
+        rh.get_all_states = AsyncMock(
+            return_value=[
+                {
+                    "entity_id": "sensor.vaatwasser_profiel_eco_aantal",
+                    "state": "3",
+                    "attributes": {
+                        "power_profile": [500.0],
+                        "power_profile_interval_min": 15,
+                    },
+                }
+            ]
+        )
+        rh.get_current_state = AsyncMock(return_value=0.0)
+        optim_conf = {
+            "load_washdata_device": ["vaatwasser"],
+            "load_washdata_enabled": [True],
+            "is_manual_load": [False],
+            "nominal_power_of_deferrable_loads": [1500.0],
+            "operating_hours_of_each_deferrable_load": [0],
+            "load_dispatch_mode": ["hours"],
+        }
+        params_optim_conf = {
+            "nominal_power_of_deferrable_loads": [1500.0],
+            "operating_hours_of_each_deferrable_load": [0],
+            "load_dispatch_mode": ["hours"],
+        }
+        retrieve_hass_conf = {
+            "optimization_time_step": 15,
+            "manual_load_program_select_sensor": [""],
+            "manual_load_ready_sensor": ["input_boolean.vaatwasser_klaar_om_te_plannen"],
+        }
+        await _resolve_load_profiles(
+            rh, optim_conf, params_optim_conf, retrieve_hass_conf, {}, logger
+        )
+        # "being a washing machine" (WashData) and "being manually dispatched" are
+        # orthogonal: a non-manual load resolves regardless of any ready sensor.
+        self.assertEqual(optim_conf["nominal_power_of_deferrable_loads"][0], [500.0])
         rh.get_current_state.assert_not_awaited()
 
     async def test_resolve_rc_hidden_state_init_uses_fresh_persisted_entry(self):

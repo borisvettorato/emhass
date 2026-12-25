@@ -5748,7 +5748,9 @@ def _build_heatmap_axis(index: pd.Index) -> tuple[list, list[str]]:
     return display_labels, display_labels
 
 
-def _build_heatmap_figure(df: pd.DataFrame, cols_p: list[str]) -> str | None:
+def _build_heatmap_figure(
+    df: pd.DataFrame, cols_p: list[str], display_rename: dict[str, str] | None = None
+) -> str | None:
     """Build 2D schedule heatmap of system powers across timesteps."""
     hm_cols = [c for c in cols_p if c in df.columns][:10]
     if len(df) < 2 or len(hm_cols) < 2:
@@ -5756,13 +5758,14 @@ def _build_heatmap_figure(df: pd.DataFrame, cols_p: list[str]) -> str | None:
     matrix_df = df[hm_cols].apply(pd.to_numeric, errors="coerce")
     if not matrix_df.notna().any().any():
         return None
+    hm_labels = [(display_rename or {}).get(c, c) for c in hm_cols]
 
     x_coords, x_labels = _build_heatmap_axis(df.index)
     fig = go.Figure(
         data=go.Heatmap(
             z=matrix_df.T.to_numpy(dtype=float),
             x=x_coords,
-            y=hm_cols,
+            y=hm_labels,
             customdata=[x_labels for _ in hm_cols],
             hovertemplate="Time: %{customdata}<br>Channel: %{y}<br>Power: %{z:.1f} W<extra></extra>",
             colorscale="RdBu",
@@ -6107,6 +6110,15 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
     df[all_power_cols] = df[all_power_cols].round().astype("Int64")
     df[cols_else] = df[cols_else].round(3)
 
+    # Friendly per-load names (Wasmachine, Woonkamer, ...) for the
+    # "P_deferrableN" traces, display-only: cols_p/all_power_cols and the
+    # underlying df keep their original P_deferrableN names throughout, so
+    # the opt_res CSV schema is untouched.
+    load_display_names = ui_meta.get("load_display_names") or []
+    load_display_rename = {
+        f"P_deferrable{idx}": name for idx, name in enumerate(load_display_names) if name
+    }
+
     # Create plots
     # Figure 0: Systems Powers (loads Plotly.js once for all figures in the template)
     n_colors = len(cols_p)
@@ -6114,7 +6126,7 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
         "jet", [n / (n_colors - 1) if n_colors > 1 else 0 for n in range(n_colors)]
     )
     fig_0 = px.line(
-        df[cols_p],
+        df[cols_p].rename(columns=load_display_rename),
         title="Systems powers schedule after optimization results",
         template="presentation",
         line_shape="hv",
@@ -6205,7 +6217,7 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
     # Advanced analytical figures
     image_path_energy_pie = _build_energy_pie_figure(df_num, ui_meta)
     image_path_histograms = _build_histograms_figure(df_num)
-    image_path_heatmap = _build_heatmap_figure(df_num, cols_p)
+    image_path_heatmap = _build_heatmap_figure(df_num, cols_p, load_display_rename)
     image_path_load_eff = _build_load_effectiveness_figure(df_num, ui_meta)
     fed_figures = _build_federated_figures(df_num)
     image_path_stage_times = _build_stage_times_figure(ui_meta)

@@ -2202,6 +2202,24 @@ def _attach_ui_metadata(
     elif isinstance(raw_step, int | float) and raw_step > 0:
         step_hours = float(raw_step) / 60.0
 
+    # Friendly per-load names for the "P_deferrableN" chart/heatmap traces -
+    # a thermal room's own name (def_load_config[k].thermal_battery.name)
+    # wins over load_names[k], matching how each is otherwise surfaced to
+    # the user; None where neither is set, so get_injection_dict leaves that
+    # trace's raw column name alone.
+    def_load_config = optim_conf.get("def_load_config") or []
+    load_names_cfg = optim_conf.get("load_names") or []
+    load_display_names = []
+    for k in range(optim_conf.get("number_of_deferrable_loads", 0) or 0):
+        name = None
+        if k < len(def_load_config) and isinstance(def_load_config[k], dict):
+            thermal_battery = def_load_config[k].get("thermal_battery")
+            if isinstance(thermal_battery, dict) and thermal_battery.get("name"):
+                name = str(thermal_battery["name"])
+        if name is None and k < len(load_names_cfg) and load_names_cfg[k]:
+            name = str(load_names_cfg[k])
+        load_display_names.append(name)
+
     opt_res.attrs["emhass_ui_meta"] = {
         "emhass_version": last_run.emhass_version(),
         "last_run": last_run_snap,
@@ -2224,6 +2242,7 @@ def _attach_ui_metadata(
         },
         "pv_quantiles": pv_quantiles_meta,
         "load_history_series": load_history_meta,
+        "load_display_names": load_display_names,
     }
 
 

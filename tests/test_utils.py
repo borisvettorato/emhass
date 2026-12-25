@@ -639,6 +639,38 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pd.Timestamp(start), pd.Timestamp(grid[0]))
         self.assertEqual(pd.Timestamp(start).tz_convert("UTC").second, 0)
 
+    def test_default_load_publish_ids_unchanged_when_opt_out(self):
+        # use_load_names defaults False: index-based names, byte-identical to
+        # before this feature existed, even when a load_name is given.
+        ids = utils._default_load_publish_ids(0, load_name="Wasmachine", use_load_names=False)
+        self.assertEqual(ids["custom_deferrable_forecast_id"]["entity_id"], "sensor.p_deferrable0")
+        self.assertEqual(
+            ids["custom_deferrable_forecast_id"]["friendly_name"], "Deferrable Load 0"
+        )
+        self.assertEqual(ids["custom_load_plan_id"]["entity_id"], "sensor.load_plan0")
+
+    def test_default_load_publish_ids_uses_load_name_when_opt_in(self):
+        ids = utils._default_load_publish_ids(0, load_name="Wasmachine", use_load_names=True)
+        self.assertEqual(
+            ids["custom_deferrable_forecast_id"]["entity_id"], "sensor.p_deferrable_wasmachine"
+        )
+        self.assertEqual(
+            ids["custom_deferrable_forecast_id"]["friendly_name"], "Wasmachine Power"
+        )
+        self.assertEqual(
+            ids["custom_deferrable_state_id"]["entity_id"], "sensor.p_deferrable_wasmachine_state"
+        )
+        self.assertEqual(
+            ids["custom_load_plan_id"]["entity_id"], "sensor.load_plan_wasmachine"
+        )
+        self.assertEqual(ids["custom_load_plan_id"]["friendly_name"], "Wasmachine planned run")
+
+    def test_default_load_publish_ids_falls_back_to_index_for_empty_load_name(self):
+        # Opted in, but this particular load has no load_names entry - keeps
+        # the index-based name rather than publishing an ambiguous "sensor.p_deferrable_".
+        ids = utils._default_load_publish_ids(2, load_name="", use_load_names=True)
+        self.assertEqual(ids["custom_deferrable_forecast_id"]["entity_id"], "sensor.p_deferrable2")
+
     async def test_dayahead_forwards_current_period_peak(self):
         """The capacity-tariff peak floor (current_period_peak) must reach
         passed_data in the DAYAHEAD path, not only MPC. The dayahead branch
@@ -709,9 +741,12 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(params, str)
         params = orjson.loads(params)
         self.assertEqual(params["passed_data"]["prediction_horizon"], 10)
-        self.assertEqual(
-            params["passed_data"]["soc_init"], plant_conf["battery_target_state_of_charge"]
-        )
+        # soc_init is not in self.runtimeparams_json, so for naive-mpc-optim it
+        # stays None here - a marker meaning "not explicitly provided", resolved
+        # later from a live sensor read (falling back to
+        # battery_target_state_of_charge) in command_line._resolve_live_soc_init,
+        # not inside treat_runtimeparams itself.
+        self.assertIsNone(params["passed_data"]["soc_init"])
         self.assertEqual(
             params["passed_data"]["soc_final"], plant_conf["battery_target_state_of_charge"]
         )

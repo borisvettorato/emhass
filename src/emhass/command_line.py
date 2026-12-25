@@ -6505,6 +6505,140 @@ async def dayahead_forecast_optim(
     return opt_res_dayahead
 
 
+async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) -> None:
+    """Fill in soc_init from the configured sensor_battery_state_of_charge
+    read live, for any battery the caller did not pass soc_init for
+    explicitly (left as the None marker by treat_runtimeparams's
+    naive-mpc-optim branch) - mirrors how PV/load forecasts are already
+    fetched live for this mode, instead of silently defaulting to
+    battery_target_state_of_charge as if it were the real current level.
+
+    Falls back to battery_target_state_of_charge (today's behaviour) for a
+    battery whose sensor is unset, unreadable, unavailable, or not numeric.
+    Never raises.
+
+    Home Assistant typically reports SOC as a 0-100 percentage while
+    soc_init is a 0-1 fraction; a read already <= 1.0 is kept as-is (a
+    sensor that already reports a fraction).
+    """
+    passed_data = input_data_dict["params"]["passed_data"]
+    soc_init = passed_data.get("soc_init")
+    if soc_init is None:
+        pending = [0]
+    elif isinstance(soc_init, list):
+        pending = [k for k, v in enumerate(soc_init) if v is None]
+    else:
+        pending = []
+    if not pending:
+        return
+    plant_conf = input_data_dict["params"]["plant_conf"]
+    retrieve_hass_conf = input_data_dict["params"]["retrieve_hass_conf"]
+    rh = input_data_dict["rh"]
+    sensors = retrieve_hass_conf.get("sensor_battery_state_of_charge")
+    sensor_list = sensors if isinstance(sensors, list) else [sensors]
+    target = plant_conf["battery_target_state_of_charge"]
+    target_list = target if isinstance(target, list) else [target]
+
+    async def _read_one(k: int) -> float:
+        target_k = target_list[k] if k < len(target_list) else target_list[0]
+        sensor = sensor_list[k] if k < len(sensor_list) else None
+        if not sensor:
+            logger.info(
+                "naive-mpc-optim: soc_init not provided and sensor_battery_state_of_charge "
+                "is not configured for battery %d; using battery_target_state_of_charge=%s",
+                k,
+                target_k,
+            )
+            return target_k
+        value = await rh.get_current_state(sensor)
+        if value is None:
+            logger.warning(
+                "naive-mpc-optim: soc_init not provided and live sensor '%s' is unavailable; "
+                "using battery_target_state_of_charge=%s instead",
+                sensor,
+                target_k,
+            )
+            return target_k
+        if value > 1.0:
+            value = value / 100.0
+        logger.info(
+            "naive-mpc-optim: soc_init not provided; using live sensor '%s' = %.3f",
+            sensor,
+            value,
+        )
+        return value
+
+    if isinstance(soc_init, list):
+        resolved = list(soc_init)
+        for k in pending:
+            resolved[k] = await _read_one(k)
+        passed_data["soc_init"] = resolved
+    else:
+        passed_data["soc_init"] = await _read_one(0)
+
+
+async def _resolve_live_room_start_temperatures(
+    input_data_dict: dict, logger: logging.Logger
+) -> None:
+    """Fill in start_temperature for every room-auto thermal_battery load the
+    caller did not pass heater_start_temperatures for explicitly (marked by
+    treat_runtimeparams in _mpc_live_start_temp_indices), reading the room's
+    live heatpump_room_temp_sensors entry instead of silently keeping the
+    room_auto/indoor_target_temperature placeholder as if it were the real
+    current temperature.
+
+    Falls back to that placeholder (leaves it unchanged) when the room has
+    no configured sensor, or the live read fails. Never raises.
+    """
+    passed_data = input_data_dict["params"]["passed_data"]
+    indices = passed_data.pop("_mpc_live_start_temp_indices", None)
+    if not indices:
+        return
+    optim_conf = input_data_dict["params"]["optim_conf"]
+    retrieve_hass_conf = input_data_dict["params"]["retrieve_hass_conf"]
+    rh = input_data_dict["rh"]
+    def_load_config = optim_conf.get("def_load_config") or []
+    room_sensor_by_name = _resolve_room_temp_entity_map(optim_conf, retrieve_hass_conf)
+    for k in indices:
+        if k >= len(def_load_config) or not isinstance(def_load_config[k], dict):
+            continue
+        thermal_battery = def_load_config[k].get("thermal_battery")
+        if not isinstance(thermal_battery, dict):
+            continue
+        name = str(thermal_battery.get("name", "")).strip()
+        sensor = room_sensor_by_name.get(name)
+        placeholder = thermal_battery.get("start_temperature")
+        if not sensor:
+            logger.info(
+                "naive-mpc-optim: heater_start_temperatures[%d] not provided and room '%s' "
+                "has no configured heatpump_room_temp_sensors entry; keeping "
+                "start_temperature=%s",
+                k,
+                name or k,
+                placeholder,
+            )
+            continue
+        value = await rh.get_current_state(sensor)
+        if value is None:
+            logger.warning(
+                "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
+                "'%s' is unavailable; keeping start_temperature=%s",
+                k,
+                sensor,
+                placeholder,
+            )
+            continue
+        thermal_battery["start_temperature"] = value
+        logger.info(
+            "naive-mpc-optim: heater_start_temperatures[%d] not provided; using live sensor "
+            "'%s' = %.2f for room '%s'",
+            k,
+            sensor,
+            value,
+            name or k,
+        )
+
+
 async def naive_mpc_optim(
     input_data_dict: dict,
     logger: logging.Logger,
@@ -6528,6 +6662,8 @@ async def naive_mpc_optim(
     """
     _t0 = _time.monotonic()
     await _apply_manual_load_runtime_overrides(input_data_dict, logger)
+    await _resolve_live_soc_init(input_data_dict, logger)
+    await _resolve_live_room_start_temperatures(input_data_dict, logger)
     logger.info("Performing naive MPC optimization")
     # Prepare forecast data with costs, prices, outdoor temp, and GHI (with resolution warning)
     with stage_timer(input_data_dict["stage_times"], "price_prep", logger):

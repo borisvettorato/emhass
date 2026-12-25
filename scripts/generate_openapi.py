@@ -32,6 +32,7 @@ CURATED = {
     "/get-config/server-changes": {"GET"},
     "/get-room-temperature-forecast": {"GET"},
     "/room-schedule": {"GET", "POST"},
+    "/room-schedule/day/{day}": {"POST"},
     "/set-config": {"POST"},
     "/set-config/confirm-server": {"POST"},
     "/get-json": {"POST"},
@@ -309,6 +310,56 @@ def build_spec(routes: set | None = None) -> dict:
                     "500": {"description": "Save failure"},
                 },
             },
+        },
+        "/room-schedule/day/{day}": {
+            "post": {
+                "summary": "Update one room's schedule for one day only",
+                "description": (
+                    "Merges server-side into the persisted weekly schedule, so a caller "
+                    "never has to GET, merge, and re-POST the whole week itself."
+                ),
+                "parameters": [
+                    {
+                        "name": "day",
+                        "in": "path",
+                        "required": True,
+                        "schema": {
+                            "type": "string",
+                            "enum": [
+                                "Monday",
+                                "Tuesday",
+                                "Wednesday",
+                                "Thursday",
+                                "Friday",
+                                "Saturday",
+                                "Sunday",
+                            ],
+                        },
+                    }
+                ],
+                "requestBody": json_ct(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "room": {"type": "string"},
+                            "min_temperatures": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                            },
+                            "max_temperatures": {
+                                "type": "array",
+                                "items": {"type": "number"},
+                            },
+                        },
+                        "required": ["room", "min_temperatures"],
+                    }
+                ),
+                "responses": {
+                    "201": {"description": "Saved"},
+                    "400": {"description": "Unknown day, invalid JSON body, or invalid payload"},
+                    "500": {"description": "Save failure"},
+                },
+            }
         },
         "/set-config": {
             "post": {

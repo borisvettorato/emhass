@@ -1250,6 +1250,13 @@
       "input": "array.string",
       "default_value": "load_1"
     },
+    "use_load_names_for_published_entities": {
+      "friendly_name": "Use load names in published entity IDs",
+      "Description": "Opt-in, default off. When enabled, the Home Assistant entities EMHASS publishes for a deferrable load (forecast power, command state, predicted temperature, heating demand, comfort target, load plan) are named from that load's load_names entry (e.g. sensor.p_deferrable_washing_machine) instead of its index (e.g. sensor.p_deferrable0). A load with an empty load_names entry keeps the index-based name. Off by default so existing dashboards/automations referencing the index-based entity IDs keep working; changing this after they have been created in Home Assistant does not rename the existing entities, it only changes which entity_id is published going forward.",
+      "input": "boolean",
+      "default_value": false,
+      "unit": "none"
+    },
     "load_dispatch_mode": {
       "friendly_name": "Dispatch mode",
       "Description": "Per-load optimization mode: hours (runtime via operating hours) or energy_kwh (deliver target energy). Program-based sequencing is controlled by the load type itself.",

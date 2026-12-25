@@ -412,6 +412,7 @@
   "load_names": [
     "load_1"
   ],
+  "use_load_names_for_published_entities": false,
   "load_dispatch_mode": [
     "hours"
   ],

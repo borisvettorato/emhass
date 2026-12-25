@@ -167,7 +167,7 @@
     "/room-schedule/day/{day}": {
       "post": {
         "summary": "Update one room's schedule for one day only",
-        "description": "Merges a single room's temperature slots for a single day into the persisted weekly schedule server-side, so a caller (e.g. a per-day-of-week dropdown automation) never has to GET, merge, and re-POST the whole week itself.",
+        "description": "Merges server-side into the persisted weekly schedule, so a caller never has to GET, merge, and re-POST the whole week itself.",
         "parameters": [
           {
             "name": "day",
@@ -175,7 +175,15 @@
             "required": true,
             "schema": {
               "type": "string",
-              "enum": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+              "enum": [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday"
+              ]
             }
           }
         ],
@@ -201,7 +209,10 @@
                     }
                   }
                 },
-                "required": ["room", "min_temperatures"]
+                "required": [
+                  "room",
+                  "min_temperatures"
+                ]
               }
             }
           }
@@ -211,7 +222,7 @@
             "description": "Saved"
           },
           "400": {
-            "description": "Invalid JSON body or schedule payload"
+            "description": "Unknown day, invalid JSON body, or invalid payload"
           },
           "500": {
             "description": "Save failure"
@@ -1324,6 +1335,43 @@
             "title": "Continually publish optimization results",
             "description": "set to True to save entities to .json after an optimization run. Then automatically republish the saved entities (with updated current state value) every freq minutes. entity data saved to data_path/entities."
           },
+          "mqtt_discovery_enabled": {
+            "type": "boolean",
+            "default": false,
+            "title": "Publish comfort-profile selects via MQTT Discovery",
+            "description": "Set to True to publish a genuinely interactive Home Assistant 'select' entity per (room, day-of-week) comfort-profile assignment via MQTT Discovery (the same mechanism Zigbee2MQTT/Tasmota/ESPHome use), so it can be changed directly from a Home Assistant dashboard. Requires the optional 'aiomqtt' package (the 'mqtt' extra) and a reachable MQTT broker (mqtt_broker_host). Defaults to False - no MQTT activity at all unless explicitly enabled."
+          },
+          "mqtt_broker_host": {
+            "type": "string",
+            "default": "",
+            "title": "MQTT broker host",
+            "description": "The IP address or hostname of your MQTT broker. Only used when mqtt_discovery_enabled is True."
+          },
+          "mqtt_broker_port": {
+            "type": "integer",
+            "default": 1883,
+            "title": "MQTT broker port",
+            "x-unit": "count",
+            "description": "The port number for your MQTT broker. Defaults to 1883. (unit: count)"
+          },
+          "mqtt_username": {
+            "type": "string",
+            "default": "",
+            "title": "MQTT username",
+            "description": "Username for the MQTT broker, if it requires authentication. Leave empty for an anonymous connection."
+          },
+          "mqtt_password": {
+            "type": "string",
+            "default": "",
+            "title": "MQTT password",
+            "description": "Password for the MQTT broker, if it requires authentication. Leave empty for an anonymous connection."
+          },
+          "mqtt_discovery_prefix": {
+            "type": "string",
+            "default": "homeassistant",
+            "title": "MQTT discovery prefix",
+            "description": "The MQTT Discovery topic prefix Home Assistant's own MQTT integration listens on. Defaults to 'homeassistant' (Home Assistant's own default - only change this if you reconfigured discovery_prefix there too)."
+          },
           "publish_horizon_attributes": {
             "type": "boolean",
             "default": true,
@@ -2180,6 +2228,12 @@
             },
             "title": "Load names",
             "description": "Name per load tab (for example: Washing Machine, Dishwasher, Pool Pump)."
+          },
+          "use_load_names_for_published_entities": {
+            "type": "boolean",
+            "default": false,
+            "title": "Use load names in published entity IDs",
+            "description": "Opt-in, default off. When enabled, the Home Assistant entities EMHASS publishes for a deferrable load (forecast power, command state, predicted temperature, heating demand, comfort target, load plan) are named from that load's load_names entry (e.g. sensor.p_deferrable_washing_machine) instead of its index (e.g. sensor.p_deferrable0). A load with an empty load_names entry keeps the index-based name. Off by default so existing dashboards/automations referencing the index-based entity IDs keep working; changing this after they have been created in Home Assistant does not rename the existing entities, it only changes which entity_id is published going forward."
           },
           "load_dispatch_mode": {
             "type": "array",

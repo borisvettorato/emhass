@@ -2867,52 +2867,89 @@ _LOAD_PUBLISH_ID_KEYS = (
 )
 
 
-def _default_load_publish_ids(k: int, temperature_unit: str = "°C") -> dict[str, dict]:
+def _load_publish_slug(load_name: str) -> str:
+    """A safe entity_id fragment for a load name (lowercase, non-alnum
+    collapsed to underscores) - same pattern as the room/program slugs used
+    elsewhere (mqtt_discovery._room_slug, utils' own room-auto builders)."""
+    slug = re.sub(r"[^a-z0-9_]+", "_", load_name.strip().lower()).strip("_")
+    return slug
+
+
+def _default_load_publish_ids(
+    k: int,
+    temperature_unit: str = "°C",
+    load_name: str = "",
+    use_load_names: bool = False,
+) -> dict[str, dict]:
     """Default Home Assistant entities for deferrable load ``k``, keyed by the
-    passed_data id list each belongs to."""
+    passed_data id list each belongs to.
+
+    ``use_load_names_for_published_entities`` (opt-in, default off): when
+    true and ``load_name`` is non-empty, the entity_id is named from the
+    load's own load_names entry instead of its index - e.g.
+    ``sensor.p_deferrable_washing_machine`` instead of
+    ``sensor.p_deferrable0``. A load with an empty load_names entry keeps
+    the index-based name regardless, so this is never a partial/ambiguous
+    rename within one install.
+    """
+    slug = _load_publish_slug(load_name) if use_load_names else ""
+    label = slug or str(k)
+    display = load_name.strip() if slug else f"Load {k}"
     return {
         "custom_deferrable_forecast_id": {
-            "entity_id": f"sensor.p_deferrable{k}",
+            "entity_id": f"sensor.p_deferrable_{label}" if slug else f"sensor.p_deferrable{k}",
             "device_class": "power",
             "unit_of_measurement": "W",
-            "friendly_name": f"Deferrable Load {k}",
+            "friendly_name": f"{display} Power" if slug else f"Deferrable Load {k}",
         },
         "custom_deferrable_state_id": {
-            "entity_id": f"sensor.p_deferrable{k}_state",
+            "entity_id": f"sensor.p_deferrable_{label}_state"
+            if slug
+            else f"sensor.p_deferrable{k}_state",
             "device_class": "enum",
             "unit_of_measurement": "",
-            "friendly_name": f"Deferrable Load {k} Command",
+            "friendly_name": f"{display} Command" if slug else f"Deferrable Load {k} Command",
         },
         "custom_predicted_temperature_id": {
-            "entity_id": f"sensor.temp_predicted{k}",
+            "entity_id": f"sensor.temp_predicted_{label}"
+            if slug
+            else f"sensor.temp_predicted{k}",
             "device_class": "temperature",
             "unit_of_measurement": temperature_unit,
-            "friendly_name": f"Predicted temperature {k}",
+            "friendly_name": f"{display} Predicted temperature"
+            if slug
+            else f"Predicted temperature {k}",
         },
         "custom_heating_demand_id": {
-            "entity_id": f"sensor.heating_demand{k}",
+            "entity_id": f"sensor.heating_demand_{label}"
+            if slug
+            else f"sensor.heating_demand{k}",
             "device_class": "energy",
             "unit_of_measurement": "kWh",
-            "friendly_name": f"Heating demand {k}",
+            "friendly_name": f"{display} Heating demand" if slug else f"Heating demand {k}",
         },
         # Current effective comfort-band minimum for a thermal_battery/thermal_config
         # room (see command_line._publish_comfort_targets) - published only when that
         # room has a real room_thermal_schedule.json entry, so a room with no saved
         # schedule publishes nothing under this id (zero-config unaffected).
         "custom_comfort_target_id": {
-            "entity_id": f"sensor.comfort_target_heater{k}",
+            "entity_id": f"sensor.comfort_target_{label}"
+            if slug
+            else f"sensor.comfort_target_heater{k}",
             "device_class": "temperature",
             "unit_of_measurement": temperature_unit,
-            "friendly_name": f"Comfort target temperature {k}",
+            "friendly_name": f"{display} Comfort target temperature"
+            if slug
+            else f"Comfort target temperature {k}",
         },
         # Next planned run window for a manual/deferrable load (see
         # command_line._publish_load_plans) - published only for loads with
         # is_manual_load true.
         "custom_load_plan_id": {
-            "entity_id": f"sensor.load_plan{k}",
+            "entity_id": f"sensor.load_plan_{label}" if slug else f"sensor.load_plan{k}",
             "device_class": "enum",
             "unit_of_measurement": "",
-            "friendly_name": f"Load {k} planned run",
+            "friendly_name": f"{display} planned run" if slug else f"Load {k} planned run",
         },
     }
 
@@ -2976,8 +3013,15 @@ async def treat_runtimeparams(
     # Some default data needed: one publish id per load, for at most the saved ceiling
     # of loads before the final count is known. The ids of any further load are padded
     # once it is (below).
+    use_load_names = bool(params["optim_conf"].get("use_load_names_for_published_entities"))
+    load_names_conf = params["optim_conf"].get("load_names") or []
     load_ids = [
-        _default_load_publish_ids(k, default_temperature_unit)
+        _default_load_publish_ids(
+            k,
+            default_temperature_unit,
+            load_name=str(load_names_conf[k]) if k < len(load_names_conf) else "",
+            use_load_names=use_load_names,
+        )
         for k in range(
             min(params["optim_conf"]["number_of_deferrable_loads"], MAX_SAVED_DEFERRABLE_LOADS)
         )
@@ -3565,7 +3609,13 @@ async def treat_runtimeparams(
                 # the single-battery model (and existing tests pinning this
                 # exact shape) are untouched.
                 if "soc_init" not in runtimeparams.keys():
-                    soc_init = params["plant_conf"]["battery_target_state_of_charge"]
+                    # Not explicitly passed by the caller - resolved from a live
+                    # sensor read in naive_mpc_optim, falling back to
+                    # battery_target_state_of_charge only if that read fails
+                    # (see command_line._resolve_live_soc_init). None here is a
+                    # marker meaning "not explicitly provided", not a real SOC
+                    # value, so the checks below skip it.
+                    soc_init = None
                 else:
                     soc_init = runtimeparams["soc_init"]
                     if isinstance(soc_init, list):
@@ -3583,15 +3633,16 @@ async def treat_runtimeparams(
                                 f"to every battery) or a list of exactly 1 entry"
                             )
                         soc_init = soc_init[0]
-                reject_soc_fraction_above_one("soc_init", soc_init, logger)
-                if soc_init < params["plant_conf"]["battery_minimum_state_of_charge"]:
-                    logger.warning(
-                        f"Passed soc_init={soc_init} is lower than soc_min={params['plant_conf']['battery_minimum_state_of_charge']}, keeping real initial SOC for optimization recovery"
-                    )
-                if soc_init > params["plant_conf"]["battery_maximum_state_of_charge"]:
-                    logger.warning(
-                        f"Passed soc_init={soc_init} is greater than soc_max={params['plant_conf']['battery_maximum_state_of_charge']}, keeping real initial SOC for optimization recovery"
-                    )
+                if soc_init is not None:
+                    reject_soc_fraction_above_one("soc_init", soc_init, logger)
+                    if soc_init < params["plant_conf"]["battery_minimum_state_of_charge"]:
+                        logger.warning(
+                            f"Passed soc_init={soc_init} is lower than soc_min={params['plant_conf']['battery_minimum_state_of_charge']}, keeping real initial SOC for optimization recovery"
+                        )
+                    if soc_init > params["plant_conf"]["battery_maximum_state_of_charge"]:
+                        logger.warning(
+                            f"Passed soc_init={soc_init} is greater than soc_max={params['plant_conf']['battery_maximum_state_of_charge']}, keeping real initial SOC for optimization recovery"
+                        )
                 params["passed_data"]["soc_init"] = soc_init
                 if "soc_final" not in runtimeparams.keys():
                     soc_final = params["plant_conf"]["battery_target_state_of_charge"]
@@ -3629,9 +3680,19 @@ async def treat_runtimeparams(
                 min_list = params["plant_conf"]["battery_minimum_state_of_charge"]
                 max_list = params["plant_conf"]["battery_maximum_state_of_charge"]
 
-                def _resolve_soc_runtime_list(key: str, fallback_list: list) -> list:
+                def _resolve_soc_runtime_list(
+                    key: str, fallback_list: list, use_none_if_missing: bool = False
+                ) -> list:
                     if key not in runtimeparams.keys():
-                        return list(fallback_list)
+                        # soc_init: None per battery marks "not explicitly
+                        # provided" for naive_mpc_optim's live-sensor-read
+                        # fallback (see command_line._resolve_live_soc_init).
+                        # soc_final keeps today's target_list fallback.
+                        return (
+                            [None] * num_batteries
+                            if use_none_if_missing
+                            else list(fallback_list)
+                        )
                     value = runtimeparams[key]
                     if isinstance(value, list):
                         if len(value) != num_batteries:
@@ -3644,9 +3705,13 @@ async def treat_runtimeparams(
                         return list(value)
                     return [value] * num_batteries
 
-                soc_init_list = _resolve_soc_runtime_list("soc_init", target_list)
+                soc_init_list = _resolve_soc_runtime_list(
+                    "soc_init", target_list, use_none_if_missing=True
+                )
                 reject_soc_fraction_above_one("soc_init", soc_init_list, logger)
                 for k in range(num_batteries):
+                    if soc_init_list[k] is None:
+                        continue
                     if soc_init_list[k] < min_list[k]:
                         logger.warning(
                             f"Passed soc_init[{k}]={soc_init_list[k]} is lower than "
@@ -3838,6 +3903,35 @@ async def treat_runtimeparams(
                         params["optim_conf"]["def_load_config"][k]["thermal_config"][
                             "start_temperature"
                         ] = runtimeparams["heater_start_temperatures"][k]
+                # Room-auto/boiler-auto entries use "thermal_battery", a different
+                # shape from the manually-specified "thermal_config" above (see
+                # utils' own room/boiler-auto builders) - heater_start_temperatures
+                # never reached these before (the check above only ever matched
+                # "thermal_config"). Handled separately, start_temperature only:
+                # desired/target temperature for this shape is
+                # indoor_target_temperature, a planning input, not a "current
+                # reading" like start_temperature/soc_init.
+                thermal_battery = params["optim_conf"]["def_load_config"][k].get(
+                    "thermal_battery"
+                )
+                if isinstance(thermal_battery, dict):
+                    if (
+                        "heater_start_temperatures" in runtimeparams
+                        and len(runtimeparams["heater_start_temperatures"]) > k
+                    ):
+                        thermal_battery["start_temperature"] = runtimeparams[
+                            "heater_start_temperatures"
+                        ][k]
+                    elif set_type == "naive-mpc-optim":
+                        # Not explicitly passed by the caller - mark this load so
+                        # naive_mpc_optim can fill it in from the room's live
+                        # temperature sensor (heatpump_room_temp_sensors), falling
+                        # back to today's room_auto/indoor_target_temperature
+                        # placeholder only if that read fails - see
+                        # command_line._resolve_live_room_start_temperatures.
+                        params["passed_data"].setdefault(
+                            "_mpc_live_start_temp_indices", []
+                        ).append(k)
 
         # Shared thermal tanks (multi-source storage) passed at runtime: the
         # manual flat alternative to heat_topology (issue #539). Same surface
@@ -4785,8 +4879,16 @@ async def treat_runtimeparams(
                             len(ids),
                             final_num_def_loads - 1,
                         )
+                    pad_use_load_names = bool(
+                        optim_conf.get("use_load_names_for_published_entities")
+                    )
+                    pad_load_names = optim_conf.get("load_names") or []
                     passed_data[ids_key] = list(ids) + [
-                        _default_load_publish_ids(k)[ids_key]
+                        _default_load_publish_ids(
+                            k,
+                            load_name=str(pad_load_names[k]) if k < len(pad_load_names) else "",
+                            use_load_names=pad_use_load_names,
+                        )[ids_key]
                         for k in range(len(ids), final_num_def_loads)
                     ]
 

@@ -34,6 +34,8 @@ from emhass.command_line import (
     _prepare_dayahead_optim,
     _publish_and_update_freq,
     _publish_from_saved_entities,
+    _resolve_live_room_start_temperatures,
+    _resolve_live_soc_init,
     adjust_pv_forecast,
     continual_publish,
     dayahead_forecast_optim,
@@ -1133,6 +1135,173 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(opt_res, pd.DataFrame)
         self.assertEqual(opt_res.isnull().sum().sum(), 0)
         self.assertEqual(len(opt_res), 10)
+
+    async def test_resolve_live_soc_init_uses_live_sensor_percentage(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=76.0)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": None},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {
+                    "sensor_battery_state_of_charge": "sensor.battery_state_of_charge"
+                },
+            },
+        }
+        await _resolve_live_soc_init(input_data_dict, logger)
+        self.assertAlmostEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.76)
+        rh.get_current_state.assert_awaited_once_with("sensor.battery_state_of_charge")
+
+    async def test_resolve_live_soc_init_keeps_already_fractional_reading(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=0.5)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": None},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {
+                    "sensor_battery_state_of_charge": "sensor.battery_state_of_charge"
+                },
+            },
+        }
+        await _resolve_live_soc_init(input_data_dict, logger)
+        self.assertAlmostEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.5)
+
+    async def test_resolve_live_soc_init_falls_back_when_sensor_unavailable(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=None)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": None},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {
+                    "sensor_battery_state_of_charge": "sensor.battery_state_of_charge"
+                },
+            },
+        }
+        await _resolve_live_soc_init(input_data_dict, logger)
+        self.assertEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.6)
+
+    async def test_resolve_live_soc_init_falls_back_when_sensor_not_configured(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=76.0)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": None},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {"sensor_battery_state_of_charge": ""},
+            },
+        }
+        await _resolve_live_soc_init(input_data_dict, logger)
+        self.assertEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.6)
+        rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_live_soc_init_skips_when_explicitly_provided(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=76.0)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": 0.42},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {
+                    "sensor_battery_state_of_charge": "sensor.battery_state_of_charge"
+                },
+            },
+        }
+        await _resolve_live_soc_init(input_data_dict, logger)
+        self.assertEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.42)
+        rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_live_room_start_temperatures_uses_live_sensor(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=19.5)
+        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
+                "retrieve_hass_conf": {
+                    "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                },
+            },
+        }
+        await _resolve_live_room_start_temperatures(input_data_dict, logger)
+        self.assertAlmostEqual(thermal_battery["start_temperature"], 19.5)
+        rh.get_current_state.assert_awaited_once_with("sensor.indoor_temperature")
+        self.assertNotIn(
+            "_mpc_live_start_temp_indices", input_data_dict["params"]["passed_data"]
+        )
+
+    async def test_resolve_live_room_start_temperatures_keeps_placeholder_when_no_sensor(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=19.5)
+        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
+                "retrieve_hass_conf": {"heatpump_room_temp_sensors": [""]},
+            },
+        }
+        await _resolve_live_room_start_temperatures(input_data_dict, logger)
+        self.assertEqual(thermal_battery["start_temperature"], 21.0)
+        rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_live_room_start_temperatures_keeps_placeholder_when_sensor_unavailable(
+        self,
+    ):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=None)
+        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
+                "retrieve_hass_conf": {
+                    "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                },
+            },
+        }
+        await _resolve_live_room_start_temperatures(input_data_dict, logger)
+        self.assertEqual(thermal_battery["start_temperature"], 21.0)
+
+    async def test_resolve_live_room_start_temperatures_noop_without_marker(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=19.5)
+        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
+                "retrieve_hass_conf": {
+                    "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                },
+            },
+        }
+        await _resolve_live_room_start_temperatures(input_data_dict, logger)
+        self.assertEqual(thermal_battery["start_temperature"], 21.0)
+        rh.get_current_state.assert_not_awaited()
 
     async def test_forecast_model_predict_with_model_trained_on_another_sensor(self):
         # A model fitted on the stock sensor, then predicted after var_model switched to a

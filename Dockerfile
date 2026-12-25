@@ -77,7 +77,7 @@ RUN apt-get update \
         libhdf5-serial-dev \
     && ln -sf /usr/include/hdf5/serial /usr/include/hdf5/include \
     && uv lock \
-    && uv sync --frozen --verbose --extra mqtt \
+    && uv sync --frozen --verbose --extra mqtt --extra scip \
     && apt-get remove --purge -y --auto-remove \
         gcc \
         g++ \

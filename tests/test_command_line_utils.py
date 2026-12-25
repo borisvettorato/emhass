@@ -24,6 +24,7 @@ import time_machine
 from emhass import forecast as forecast_module
 from emhass import utils
 from emhass.command_line import (
+    ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS,
     OptimizationCache,
     OptimizationCacheKey,
     SetupContext,
@@ -1222,69 +1223,169 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         rh.get_current_state.assert_not_awaited()
 
     async def test_resolve_live_room_start_temperatures_uses_live_sensor(self):
-        rh = Mock()
-        rh.get_current_state = AsyncMock(return_value=19.5)
-        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
-        input_data_dict = {
-            "rh": rh,
-            "params": {
-                "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                "optim_conf": {
-                    "def_load_config": [{"thermal_battery": thermal_battery}],
-                    "heatpump_room_names": ["Woonkamer"],
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=19.5)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {
+                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                    },
                 },
-                "retrieve_hass_conf": {
-                    "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
-                },
-            },
-        }
-        await _resolve_live_room_start_temperatures(input_data_dict, logger)
-        self.assertAlmostEqual(thermal_battery["start_temperature"], 19.5)
-        rh.get_current_state.assert_awaited_once_with("sensor.indoor_temperature")
-        self.assertNotIn(
-            "_mpc_live_start_temp_indices", input_data_dict["params"]["passed_data"]
-        )
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            self.assertAlmostEqual(thermal_battery["start_temperature"], 19.5)
+            rh.get_current_state.assert_awaited_once_with("sensor.indoor_temperature")
+            self.assertNotIn(
+                "_mpc_live_start_temp_indices", input_data_dict["params"]["passed_data"]
+            )
 
     async def test_resolve_live_room_start_temperatures_keeps_placeholder_when_no_sensor(self):
-        rh = Mock()
-        rh.get_current_state = AsyncMock(return_value=19.5)
-        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
-        input_data_dict = {
-            "rh": rh,
-            "params": {
-                "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                "optim_conf": {
-                    "def_load_config": [{"thermal_battery": thermal_battery}],
-                    "heatpump_room_names": ["Woonkamer"],
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=19.5)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {"heatpump_room_temp_sensors": [""]},
                 },
-                "retrieve_hass_conf": {"heatpump_room_temp_sensors": [""]},
-            },
-        }
-        await _resolve_live_room_start_temperatures(input_data_dict, logger)
-        self.assertEqual(thermal_battery["start_temperature"], 21.0)
-        rh.get_current_state.assert_not_awaited()
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            self.assertEqual(thermal_battery["start_temperature"], 21.0)
+            rh.get_current_state.assert_not_awaited()
 
     async def test_resolve_live_room_start_temperatures_keeps_placeholder_when_sensor_unavailable(
         self,
     ):
-        rh = Mock()
-        rh.get_current_state = AsyncMock(return_value=None)
-        thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
-        input_data_dict = {
-            "rh": rh,
-            "params": {
-                "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                "optim_conf": {
-                    "def_load_config": [{"thermal_battery": thermal_battery}],
-                    "heatpump_room_names": ["Woonkamer"],
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=None)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {
+                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                    },
                 },
-                "retrieve_hass_conf": {
-                    "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            # No last-known reading persisted yet either: falls back to the placeholder.
+            self.assertEqual(thermal_battery["start_temperature"], 21.0)
+
+    async def test_resolve_live_room_start_temperatures_persists_successful_read(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            emhass_conf = {"data_path": pathlib.Path(tmpdir)}
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=19.5)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": emhass_conf,
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {
+                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                    },
                 },
-            },
-        }
-        await _resolve_live_room_start_temperatures(input_data_dict, logger)
-        self.assertEqual(thermal_battery["start_temperature"], 21.0)
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            persisted = await load_json_blob(
+                emhass_conf, "room_last_known_temp.json", logger, default={}
+            )
+            self.assertAlmostEqual(persisted["Woonkamer"]["value"], 19.5)
+
+    async def test_resolve_live_room_start_temperatures_uses_fresh_last_known_when_unavailable(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            emhass_conf = {"data_path": pathlib.Path(tmpdir)}
+            fresh = datetime.now(UTC).isoformat()
+            await save_json_blob(
+                emhass_conf,
+                "room_last_known_temp.json",
+                {"Woonkamer": {"value": 20.2, "timestamp": fresh}},
+                logger,
+            )
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=None)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": emhass_conf,
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {
+                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                    },
+                },
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            self.assertAlmostEqual(thermal_battery["start_temperature"], 20.2)
+
+    async def test_resolve_live_room_start_temperatures_ignores_stale_last_known_when_unavailable(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            emhass_conf = {"data_path": pathlib.Path(tmpdir)}
+            stale = (
+                datetime.now(UTC) - timedelta(hours=ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS + 1)
+            ).isoformat()
+            await save_json_blob(
+                emhass_conf,
+                "room_last_known_temp.json",
+                {"Woonkamer": {"value": 20.2, "timestamp": stale}},
+                logger,
+            )
+            rh = Mock()
+            rh.get_current_state = AsyncMock(return_value=None)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": emhass_conf,
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "optim_conf": {
+                        "def_load_config": [{"thermal_battery": thermal_battery}],
+                        "heatpump_room_names": ["Woonkamer"],
+                    },
+                    "retrieve_hass_conf": {
+                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
+                    },
+                },
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            # Too stale to trust: falls back to the static placeholder, not the old reading.
+            self.assertEqual(thermal_battery["start_temperature"], 21.0)
 
     async def test_resolve_live_room_start_temperatures_noop_without_marker(self):
         rh = Mock()

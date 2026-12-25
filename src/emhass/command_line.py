@@ -6585,6 +6585,9 @@ async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) 
         passed_data["soc_init"] = await _read_one(0)
 
 
+ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS = 6.0
+
+
 async def _resolve_live_room_start_temperatures(
     input_data_dict: dict, logger: logging.Logger
 ) -> None:
@@ -6595,8 +6598,16 @@ async def _resolve_live_room_start_temperatures(
     room_auto/indoor_target_temperature placeholder as if it were the real
     current temperature.
 
-    Falls back to that placeholder (leaves it unchanged) when the room has
-    no configured sensor, or the live read fails. Never raises.
+    A successful read is persisted to room_last_known_temp.json, keyed by
+    room name. When the live read fails (sensor unavailable - a real,
+    recurring case for this project, e.g. a flaky P1P2 bridge), that last
+    known reading is used instead of the room_auto/indoor_target_temperature
+    placeholder, as long as it is not older than
+    ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS: a few-hours-old real temperature is a
+    far better start point for a multi-hour thermal trajectory than the
+    target the room happens to be configured for. Only a room with no
+    configured sensor, or neither a live reading nor a recent persisted one,
+    falls back to that static placeholder. Never raises.
     """
     passed_data = input_data_dict["params"]["passed_data"]
     indices = passed_data.pop("_mpc_live_start_temp_indices", None)
@@ -6605,8 +6616,13 @@ async def _resolve_live_room_start_temperatures(
     optim_conf = input_data_dict["params"]["optim_conf"]
     retrieve_hass_conf = input_data_dict["params"]["retrieve_hass_conf"]
     rh = input_data_dict["rh"]
+    emhass_conf = input_data_dict["emhass_conf"]
     def_load_config = optim_conf.get("def_load_config") or []
     room_sensor_by_name = _resolve_room_temp_entity_map(optim_conf, retrieve_hass_conf)
+    last_known_file = "room_last_known_temp.json"
+    last_known = await load_json_blob(emhass_conf, last_known_file, logger, default={})
+    last_known_changed = False
+    now = datetime.now(UTC)
     for k in indices:
         if k >= len(def_load_config) or not isinstance(def_load_config[k], dict):
             continue
@@ -6628,13 +6644,35 @@ async def _resolve_live_room_start_temperatures(
             continue
         value = await rh.get_current_state(sensor)
         if value is None:
-            logger.warning(
-                "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
-                "'%s' is unavailable; keeping start_temperature=%s",
-                k,
-                sensor,
-                placeholder,
-            )
+            entry = last_known.get(name) if name else None
+            last_known_value, age_hours = None, None
+            if entry:
+                try:
+                    last_known_value = float(entry["value"])
+                    age_hours = (now - datetime.fromisoformat(entry["timestamp"])).total_seconds() / 3600.0
+                except (KeyError, TypeError, ValueError):
+                    last_known_value, age_hours = None, None
+            if last_known_value is not None and age_hours <= ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS:
+                thermal_battery["start_temperature"] = last_known_value
+                logger.warning(
+                    "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
+                    "'%s' is unavailable; using last known reading %.2f (%.1fh old) instead of "
+                    "start_temperature=%s",
+                    k,
+                    sensor,
+                    last_known_value,
+                    age_hours,
+                    placeholder,
+                )
+            else:
+                logger.warning(
+                    "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
+                    "'%s' is unavailable, with no recent last-known reading either; keeping "
+                    "start_temperature=%s",
+                    k,
+                    sensor,
+                    placeholder,
+                )
             continue
         thermal_battery["start_temperature"] = value
         logger.info(
@@ -6645,6 +6683,11 @@ async def _resolve_live_room_start_temperatures(
             value,
             name or k,
         )
+        if name:
+            last_known[name] = {"value": float(value), "timestamp": now.isoformat()}
+            last_known_changed = True
+    if last_known_changed:
+        await save_json_blob(emhass_conf, last_known_file, last_known, logger)
 
 
 RC_HIDDEN_STATE_MAX_GAP_HOURS = 2.0

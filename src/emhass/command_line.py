@@ -6613,7 +6613,12 @@ async def _resolve_live_room_start_temperatures(
     indices = passed_data.pop("_mpc_live_start_temp_indices", None)
     if not indices:
         return
-    optim_conf = input_data_dict["params"]["optim_conf"]
+    # input_data_dict["optim_conf"] - NOT input_data_dict["params"]["optim_conf"],
+    # a separate object left over from the params-parsing stage (confirmed via
+    # object identity: opt.optim_conf is input_data_dict["optim_conf"], never
+    # input_data_dict["params"]["optim_conf"]) - mutating the latter here was a
+    # silent no-op: the live/last-known temperature never reached the solver.
+    optim_conf = input_data_dict["optim_conf"]
     retrieve_hass_conf = input_data_dict["params"]["retrieve_hass_conf"]
     rh = input_data_dict["rh"]
     emhass_conf = input_data_dict["emhass_conf"]

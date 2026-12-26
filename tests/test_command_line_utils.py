@@ -1230,12 +1230,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {
                         "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                     },
@@ -1256,12 +1256,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {"heatpump_room_temp_sensors": [""]},
                 },
             }
@@ -1279,12 +1279,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {
                         "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                     },
@@ -1303,12 +1303,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": emhass_conf,
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {
                         "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                     },
@@ -1338,12 +1338,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": emhass_conf,
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {
                         "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                     },
@@ -1372,12 +1372,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             input_data_dict = {
                 "rh": rh,
                 "emhass_conf": emhass_conf,
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
-                    "optim_conf": {
-                        "def_load_config": [{"thermal_battery": thermal_battery}],
-                        "heatpump_room_names": ["Woonkamer"],
-                    },
                     "retrieve_hass_conf": {
                         "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                     },
@@ -1393,12 +1393,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
         input_data_dict = {
             "rh": rh,
+            "optim_conf": {
+                "def_load_config": [{"thermal_battery": thermal_battery}],
+                "heatpump_room_names": ["Woonkamer"],
+            },
             "params": {
                 "passed_data": {},
-                "optim_conf": {
-                    "def_load_config": [{"thermal_battery": thermal_battery}],
-                    "heatpump_room_names": ["Woonkamer"],
-                },
                 "retrieve_hass_conf": {
                     "heatpump_room_temp_sensors": ["sensor.indoor_temperature"]
                 },

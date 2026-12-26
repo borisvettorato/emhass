@@ -5775,6 +5775,19 @@ async def _apply_manual_load_runtime_overrides(input_data_dict: dict, logger: lo
     optim_conf["start_timesteps_of_each_deferrable_load"] = start_ts_list
     optim_conf["end_timesteps_of_each_deferrable_load"] = end_ts_list
 
+    # input_data_dict["params"]["optim_conf"] (this function's `optim_conf`) is a
+    # separate object from input_data_dict["optim_conf"] (what Optimization.optim_conf
+    # actually is). The MILP path is unaffected - naive_mpc_optim re-reads these same
+    # three keys from the params copy and passes them as explicit def_total_hours/
+    # def_start_timestep/def_end_timestep kwargs - but optimization_minlp.py has no such
+    # passthrough and reads self.optim_conf directly, so without this mirroring it never
+    # sees a "not ready" load's hours clamped to 0 and force-schedules it anyway.
+    top_optim_conf = input_data_dict.get("optim_conf")
+    if isinstance(top_optim_conf, dict):
+        top_optim_conf["operating_hours_of_each_deferrable_load"] = list(op_hours)
+        top_optim_conf["start_timesteps_of_each_deferrable_load"] = list(start_ts_list)
+        top_optim_conf["end_timesteps_of_each_deferrable_load"] = list(end_ts_list)
+
     if commitments_changed:
         await save_json_blob(emhass_conf, "manual_load_commitments.json", commitments, logger)
 

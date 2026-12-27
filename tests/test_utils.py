@@ -1928,6 +1928,20 @@ class TestUtils(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("figure_thermal", injection_dict)
         self.assertIn("figure_0", injection_dict)
 
+    def test_get_injection_dict_excludes_per_plant_pv_columns_from_main_chart(self):
+        # Many P_PV_plant{n} columns (one per microinverter) must not swamp
+        # figure_0's legend - the aggregate P_PV already covers the same
+        # total, same reasoning as P_grid_pos/P_grid_neg being excluded in
+        # favour of the aggregate P_grid.
+        df = self.df.copy()
+        for j in range(26):
+            df[f"P_PV_plant{j}"] = 10.0 * j
+        injection_dict = utils.get_injection_dict(df)
+        html = injection_dict["figure_0"]
+        for j in range(26):
+            self.assertNotIn(f"P_PV_plant{j}", html)
+        self.assertIn("P_PV", html)
+
     def test_get_injection_dict_single_battery_soc(self):
         # One battery: the bare SOC_opt column gives the SOC plot, as before
         df = self.df.copy()

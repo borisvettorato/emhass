@@ -6078,10 +6078,18 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
     # Clear attrs on the local copy before slicing/astype so pandas __finalize__
     # never compares embedded pd.Series objects inside attrs (#attrs-bool-error).
     df.attrs = {}
+    # P_PV_plant{n} (one per PV plant - e.g. one per microinverter, #see
+    # pv_inverter_group) is excluded here the same way P_grid_pos/P_grid_neg
+    # already are: the aggregate P_PV covers the same total, and a plant
+    # count in the dozens (one per microinverter) would otherwise swamp this
+    # chart's legend with one trace per panel.
     cols_p = [
         i
         for i in df.columns.to_list()
-        if "P_" in i and i not in _UI_DROP_PLOT_POWER_COLS and not i.startswith("fed_node_power_")
+        if "P_" in i
+        and i not in _UI_DROP_PLOT_POWER_COLS
+        and not i.startswith("fed_node_power_")
+        and not (i.startswith("P_PV_plant") and i[len("P_PV_plant") :].isdigit())
     ]
     # Let's round the data in the DF
     if "optim_status" in df.columns:
@@ -10572,6 +10580,7 @@ async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhas
         # room's field from the page instead of just leaving it blank.
         retrieve_hass_conf = params.get("retrieve_hass_conf", {})
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_temp_sensors", logger)
+        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_temp_sensors_fallback", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_valve_sensors", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_blind_sensors", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_window_sensors", logger)

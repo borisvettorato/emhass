@@ -3604,6 +3604,25 @@ def _resolve_room_temp_entity_map(optim_conf: dict, retrieve_hass_conf: dict) ->
     return entity_map
 
 
+def _resolve_room_temp_fallback_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
+    """room name -> its heatpump_room_temp_sensors_fallback entity_id, for
+    every room with both a non-empty name and a configured fallback sensor.
+    Direct sibling of _resolve_room_temp_entity_map - read only by
+    _resolve_live_room_start_temperatures when the primary sensor is
+    unavailable (see heatpump_room_temp_sensors_fallback's own description:
+    an independent-path sensor for the same room, e.g. one an MQTT bridge
+    publishes, for when the primary sensor's own integration is flaky)."""
+    room_names = optim_conf.get("heatpump_room_names", []) or []
+    room_sensors = retrieve_hass_conf.get("heatpump_room_temp_sensors_fallback", []) or []
+    entity_map: dict[str, str] = {}
+    for i, name in enumerate(room_names):
+        name = str(name).strip()
+        entity_id = str(room_sensors[i]).strip() if i < len(room_sensors) else ""
+        if name and entity_id:
+            entity_map[name] = entity_id
+    return entity_map
+
+
 def _resolve_room_blind_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:
     """room name -> its heatpump_room_blind_sensors entity_id, for every room
     with both a non-empty name and a configured blind sensor. Direct sibling
@@ -6614,15 +6633,21 @@ async def _resolve_live_room_start_temperatures(
     current temperature.
 
     A successful read is persisted to room_last_known_temp.json, keyed by
-    room name. When the live read fails (sensor unavailable - a real,
-    recurring case for this project, e.g. a flaky P1P2 bridge), that last
-    known reading is used instead of the room_auto/indoor_target_temperature
-    placeholder, as long as it is not older than
-    ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS: a few-hours-old real temperature is a
-    far better start point for a multi-hour thermal trajectory than the
-    target the room happens to be configured for. Only a room with no
-    configured sensor, or neither a live reading nor a recent persisted one,
-    falls back to that static placeholder. Never raises.
+    room name. When the primary live read fails (sensor unavailable - a
+    real, recurring case for this project, e.g. a flaky P1P2 bridge), the
+    room's heatpump_room_temp_sensors_fallback entry (if configured) is
+    tried next - an independent-path sensor for the same room, e.g. one an
+    MQTT bridge publishes directly from the heat pump's own bus, unaffected
+    by whatever makes the primary sensor's integration flaky. Only once
+    both the primary and fallback live reads fail does the last known
+    reading (from either sensor) get used instead of the
+    room_auto/indoor_target_temperature placeholder, as long as it is not
+    older than ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS: a few-hours-old real
+    temperature is a far better start point for a multi-hour thermal
+    trajectory than the target the room happens to be configured for. Only
+    a room with no configured sensor, or no live reading from either sensor
+    and no recent persisted one, falls back to that static placeholder.
+    Never raises.
     """
     passed_data = input_data_dict["params"]["passed_data"]
     indices = passed_data.pop("_mpc_live_start_temp_indices", None)
@@ -6639,6 +6664,7 @@ async def _resolve_live_room_start_temperatures(
     emhass_conf = input_data_dict["emhass_conf"]
     def_load_config = optim_conf.get("def_load_config") or []
     room_sensor_by_name = _resolve_room_temp_entity_map(optim_conf, retrieve_hass_conf)
+    room_fallback_sensor_by_name = _resolve_room_temp_fallback_entity_map(optim_conf, retrieve_hass_conf)
     last_known_file = "room_last_known_temp.json"
     last_known = await load_json_blob(emhass_conf, last_known_file, logger, default={})
     last_known_changed = False
@@ -6663,6 +6689,22 @@ async def _resolve_live_room_start_temperatures(
             )
             continue
         value = await rh.get_current_state(sensor)
+        used_sensor = sensor
+        if value is None:
+            fallback_sensor = room_fallback_sensor_by_name.get(name)
+            if fallback_sensor:
+                value = await rh.get_current_state(fallback_sensor)
+                used_sensor = fallback_sensor
+                if value is not None:
+                    logger.warning(
+                        "heater_start_temperatures[%d] not provided and primary live sensor "
+                        "'%s' is unavailable; using fallback sensor '%s' = %.2f for room '%s'",
+                        k,
+                        sensor,
+                        fallback_sensor,
+                        value,
+                        name or k,
+                    )
         if value is None:
             entry = last_known.get(name) if name else None
             last_known_value, age_hours = None, None
@@ -6676,8 +6718,8 @@ async def _resolve_live_room_start_temperatures(
                 thermal_battery["start_temperature"] = last_known_value
                 logger.warning(
                     "heater_start_temperatures[%d] not provided and live sensor "
-                    "'%s' is unavailable; using last known reading %.2f (%.1fh old) instead of "
-                    "start_temperature=%s",
+                    "'%s' is unavailable (fallback sensor also unavailable or not configured); "
+                    "using last known reading %.2f (%.1fh old) instead of start_temperature=%s",
                     k,
                     sensor,
                     last_known_value,
@@ -6687,22 +6729,23 @@ async def _resolve_live_room_start_temperatures(
             else:
                 logger.warning(
                     "heater_start_temperatures[%d] not provided and live sensor "
-                    "'%s' is unavailable, with no recent last-known reading either; keeping "
-                    "start_temperature=%s",
+                    "'%s' is unavailable (fallback sensor also unavailable or not configured), "
+                    "with no recent last-known reading either; keeping start_temperature=%s",
                     k,
                     sensor,
                     placeholder,
                 )
             continue
         thermal_battery["start_temperature"] = value
-        logger.info(
-            "heater_start_temperatures[%d] not provided; using live sensor "
-            "'%s' = %.2f for room '%s'",
-            k,
-            sensor,
-            value,
-            name or k,
-        )
+        if used_sensor == sensor:
+            logger.info(
+                "heater_start_temperatures[%d] not provided; using live sensor "
+                "'%s' = %.2f for room '%s'",
+                k,
+                sensor,
+                value,
+                name or k,
+            )
         if name:
             last_known[name] = {"value": float(value), "timestamp": now.isoformat()}
             last_known_changed = True

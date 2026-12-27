@@ -10580,7 +10580,6 @@ async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhas
         # room's field from the page instead of just leaving it blank.
         retrieve_hass_conf = params.get("retrieve_hass_conf", {})
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_temp_sensors", logger)
-        check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_temp_sensors_fallback", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_valve_sensors", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_blind_sensors", logger)
         check_def_loads(num_rooms, retrieve_hass_conf, "", "heatpump_room_window_sensors", logger)

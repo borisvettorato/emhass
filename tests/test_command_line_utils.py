@@ -1315,9 +1315,11 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
                     "retrieve_hass_conf": {
-                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"],
-                        "heatpump_room_temp_sensors_fallback": [
-                            "sensor.bridge0_sensors_temperature_room"
+                        # Comma-separated: an automatic fallback chain, tried
+                        # in order, not averaged - heatpump_room_temp_sensors'
+                        # own existing multi-sensor syntax.
+                        "heatpump_room_temp_sensors": [
+                            "sensor.indoor_temperature, sensor.bridge0_sensors_temperature_room"
                         ],
                     },
                 },
@@ -1326,6 +1328,41 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(thermal_battery["start_temperature"], 20.5)
             rh.get_current_state.assert_any_await("sensor.indoor_temperature")
             rh.get_current_state.assert_any_await("sensor.bridge0_sensors_temperature_room")
+
+    async def test_resolve_live_room_start_temperatures_tries_multiple_fallback_sensors_in_order(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rh = Mock()
+            unavailable = {"sensor.indoor_temperature", "sensor.fallback_1"}
+
+            async def get_current_state(entity_id):
+                return None if entity_id in unavailable else 19.8
+
+            rh.get_current_state = AsyncMock(side_effect=get_current_state)
+            thermal_battery = {"name": "Woonkamer", "start_temperature": 21.0}
+            input_data_dict = {
+                "rh": rh,
+                "emhass_conf": {"data_path": pathlib.Path(tmpdir)},
+                "optim_conf": {
+                    "def_load_config": [{"thermal_battery": thermal_battery}],
+                    "heatpump_room_names": ["Woonkamer"],
+                },
+                "params": {
+                    "passed_data": {"_mpc_live_start_temp_indices": [0]},
+                    "retrieve_hass_conf": {
+                        # The first two are unavailable, the third responds.
+                        "heatpump_room_temp_sensors": [
+                            "sensor.indoor_temperature, sensor.fallback_1, sensor.fallback_2"
+                        ],
+                    },
+                },
+            }
+            await _resolve_live_room_start_temperatures(input_data_dict, logger)
+            self.assertAlmostEqual(thermal_battery["start_temperature"], 19.8)
+            rh.get_current_state.assert_any_await("sensor.indoor_temperature")
+            rh.get_current_state.assert_any_await("sensor.fallback_1")
+            rh.get_current_state.assert_any_await("sensor.fallback_2")
 
     async def test_resolve_live_room_start_temperatures_falls_through_to_placeholder_when_both_sensors_unavailable(
         self,
@@ -1344,9 +1381,8 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
                 "params": {
                     "passed_data": {"_mpc_live_start_temp_indices": [0]},
                     "retrieve_hass_conf": {
-                        "heatpump_room_temp_sensors": ["sensor.indoor_temperature"],
-                        "heatpump_room_temp_sensors_fallback": [
-                            "sensor.bridge0_sensors_temperature_room"
+                        "heatpump_room_temp_sensors": [
+                            "sensor.indoor_temperature, sensor.bridge0_sensors_temperature_room"
                         ],
                     },
                 },

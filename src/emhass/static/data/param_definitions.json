@@ -2068,13 +2068,13 @@
     },
     "heatpump_room_temp_sensors": {
       "friendly_name": "Room temperature sensors (HA entities, required)",
-      "Description": "Home Assistant temperature sensor entity_ids per room. For multiple sensors in one room, enter a comma-separated list (e.g. sensor.room1_temp_1,sensor.room1_temp_2). Keep room order aligned with room names.",
+      "Description": "Home Assistant temperature sensor entity_ids per room. For multiple sensors in one room, enter a comma-separated list (e.g. sensor.room1_temp_1,sensor.room1_temp_2) - when resolving a live start temperature (naive-mpc-optim/dayahead-optim), these are tried one at a time in that order (not averaged), falling through to the next one only if an earlier one is unavailable. Useful when one sensor's integration is occasionally flaky (e.g. two bridges sharing one heat pump's own bus) but another entity for the same room is reachable through an independent path (e.g. an MQTT-published one). Keep room order aligned with room names.",
       "input": "array.string",
       "default_value": ""
     },
     "heatpump_room_temp_sensors_fallback": {
       "friendly_name": "Room temperature sensors, fallback (HA entities, optional)",
-      "Description": "Optional secondary HA temperature sensor entity_id per room, tried only when the primary heatpump_room_temp_sensors entry for that room is unavailable at the moment a live start temperature is resolved (naive-mpc-optim/dayahead-optim). Useful when the primary sensor's integration is occasionally flaky (e.g. two bridges sharing one heat pump's own bus) but another sensor for the same room is reachable through an independent path (e.g. an MQTT-published one). Keep room order aligned with room names; leave blank for a room with no fallback.",
+      "Description": "Optional fallback HA temperature sensor entity_id(s) per room, tried only when the primary heatpump_room_temp_sensors entry for that room is unavailable at the moment a live start temperature is resolved (naive-mpc-optim/dayahead-optim). For multiple fallback candidates in one room, enter a comma-separated list (e.g. sensor.room1_temp_mqtt,sensor.room1_temp_backup) - they are tried one at a time in that order (not averaged) until one responds. Useful when the primary sensor's integration is occasionally flaky (e.g. two bridges sharing one heat pump's own bus) but another sensor for the same room is reachable through an independent path (e.g. an MQTT-published one). Keep room order aligned with room names; leave blank for a room with no fallback.",
       "input": "array.string",
       "default_value": ""
     },

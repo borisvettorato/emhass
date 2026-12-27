@@ -6190,6 +6190,9 @@ def get_injection_dict(df: pd.DataFrame, plot_size: int | None = 1366) -> dict:
         or "target_temp_heater" in i
         or "min_temp_heater" in i
         or "max_temp_heater" in i
+        or "supply_temp_target_heater" in i
+        or "supply_temp_actual_heater" in i
+        or "outdoor_temp_heater" in i
     ]
     image_path_temp = None
     if len(cols_temp) > 0:

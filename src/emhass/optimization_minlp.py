@@ -791,6 +791,18 @@ def perform_minlp_optimization(
     opt_tp["optim_status"] = status if has_sol else "Infeasible"
     opt_tp[f"predicted_temp_heater{k_room}"] = np.round(sol_val(T_air), 2)
     opt_tp[f"supply_temp_target_heater{k_room}"] = np.round(sol_val(supply_temp), 2)
+    # min_temp_heater{k}/max_temp_heater{k} were enforced above (min_temp_arr/
+    # max_temp_arr) but never published - the real MILP path's own
+    # _build_results_dataframe does publish them (see optimization.py's
+    # "Store Explicit Min/Max Constraints" block), and the add-on's "Thermal
+    # loads temperature schedule" chart (utils.get_injection_dict_from_valid_results)
+    # keys its comfort-band lines on exactly these two column names, so
+    # without them a minlp_scip run's own chart had no band to show at all -
+    # confirmed missing live on the NUC. outdoor_temp_heater{k} is additive-only
+    # (AGENTS.md Section 3 rule 5), mirroring the same new column on the MILP path.
+    opt_tp[f"min_temp_heater{k_room}"] = np.round(min_temp_arr[:n], 2)
+    opt_tp[f"max_temp_heater{k_room}"] = np.round(max_temp_arr[:n], 2)
+    opt_tp[f"outdoor_temp_heater{k_room}"] = np.round(np.asarray(outdoor[:n], dtype=float), 2)
     if supply_tau_h is not None:
         # Additive-only (AGENTS.md Section 3 rule 5): the real water/refrigerant
         # temperature actually driving the physics, lagging the setpoint above.

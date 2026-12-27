@@ -13349,9 +13349,15 @@ class Optimization:
         # Shared-tank members carry `thermal_source`, not `thermal_config` /
         # `thermal_battery`, so their comfort bounds live on the owning tank.
         shared_tank_membership = self._load_shared_tank_membership()
+        outdoor_temp_for_chart = self._get_clean_outdoor_temp(data_opt, self.num_timesteps)
         for k, pred_temp_var in predicted_temps.items():
             temp_values = get_val(pred_temp_var)
             opt_tp[f"predicted_temp_heater{k}"] = np.round(temp_values, 2)
+            # Diagnostic only (never read back as a decision input) - lets the
+            # thermal chart (utils.get_injection_dict_from_valid_results) plot
+            # outdoor temperature alongside predicted/min/max/supply_temp_target
+            # for this room, see AGENTS.md Section 3 rule 5 (additive columns OK).
+            opt_tp[f"outdoor_temp_heater{k}"] = np.round(outdoor_temp_for_chart, 2)
 
             if "def_load_config" in self.optim_conf and k < len(self.optim_conf["def_load_config"]):
                 # Robustly get config (support both thermal_config and thermal_battery).

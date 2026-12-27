@@ -706,8 +706,42 @@ def perform_minlp_optimization(
     m.optimize()
     status_raw = m.getStatus()
     has_sol = m.getNSols() > 0
-    status = (status_raw or "failure").title()
-    logger.info("minlp_scip: status=%s, solved in %.2fs", status_raw, m.getSolvingTime())
+    # Mirror the real MILP path's own status convention exactly (see
+    # optimization.py's own "Optimal (Incumbent)" / last_run.OK_OPTIM_STATUSES):
+    # SCIP's "gaplimit" is the same situation as HiGHS silently reporting
+    # "optimal" after stopping within lp_solver_mip_rel_gap - HiGHS has no
+    # separate status for that. A feasible incumbent found for any other
+    # reason (time/memory/node limit) is published the same way the MILP path
+    # publishes a time-limited incumbent. Without this mapping, last_run's and
+    # plan_store's gates - both keyed on that exact MILP vocabulary - never
+    # recognise a feasible SCIP timelimit/gaplimit result as a healthy run:
+    # /api/v1/last-run reports "error" and /api/v1/plan is never updated, even
+    # though a plan was computed and published to HA sensors (confirmed live:
+    # a Woonkamer dayahead-optim hit "timelimit" with a feasible incumbent,
+    # published fine to HA, but /api/v1/plan kept serving an hours-old
+    # naive-mpc-optim snapshot purely because of this gap).
+    if status_raw in ("optimal", "gaplimit"):
+        status = "Optimal"
+    elif has_sol:
+        status = "Optimal (Incumbent)"
+    else:
+        status = (status_raw or "failure").title()
+    try:
+        gap_str = f"{m.getGap():.4f}" if has_sol else "n/a"
+        dual_str = f"{m.getDualbound():.4g}"
+    except Exception:  # pragma: no cover - diagnostics only, never fatal
+        gap_str = dual_str = "n/a"
+    logger.info(
+        "minlp_scip: status=%s (reported as %s), solved in %.2fs (presolve %.2fs), "
+        "gap=%s, dual_bound=%s, nodes=%d",
+        status_raw,
+        status,
+        m.getSolvingTime(),
+        m.getPresolvingTime(),
+        gap_str,
+        dual_str,
+        m.getNTotalNodes(),
+    )
 
     idx = data_opt.index
     opt_tp = pd.DataFrame(index=idx)

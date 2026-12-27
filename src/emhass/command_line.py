@@ -6437,6 +6437,7 @@ async def dayahead_forecast_optim(
     """
     _t0 = _time.monotonic()
     await _apply_manual_load_runtime_overrides(input_data_dict, logger)
+    await _resolve_live_room_start_temperatures(input_data_dict, logger)
     soc_init = input_data_dict["params"]["passed_data"].get("soc_init")
     soc_final = input_data_dict["params"]["passed_data"].get("soc_final")
     # Honour the already-incurred billing-period peak under a capacity tariff,
@@ -6606,8 +6607,9 @@ async def _resolve_live_room_start_temperatures(
 ) -> None:
     """Fill in start_temperature for every room-auto thermal_battery load the
     caller did not pass heater_start_temperatures for explicitly (marked by
-    treat_runtimeparams in _mpc_live_start_temp_indices), reading the room's
-    live heatpump_room_temp_sensors entry instead of silently keeping the
+    treat_runtimeparams in _mpc_live_start_temp_indices for both
+    naive-mpc-optim and dayahead-optim), reading the room's live
+    heatpump_room_temp_sensors entry instead of silently keeping the
     room_auto/indoor_target_temperature placeholder as if it were the real
     current temperature.
 
@@ -6652,7 +6654,7 @@ async def _resolve_live_room_start_temperatures(
         placeholder = thermal_battery.get("start_temperature")
         if not sensor:
             logger.info(
-                "naive-mpc-optim: heater_start_temperatures[%d] not provided and room '%s' "
+                "heater_start_temperatures[%d] not provided and room '%s' "
                 "has no configured heatpump_room_temp_sensors entry; keeping "
                 "start_temperature=%s",
                 k,
@@ -6673,7 +6675,7 @@ async def _resolve_live_room_start_temperatures(
             if last_known_value is not None and age_hours <= ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS:
                 thermal_battery["start_temperature"] = last_known_value
                 logger.warning(
-                    "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
+                    "heater_start_temperatures[%d] not provided and live sensor "
                     "'%s' is unavailable; using last known reading %.2f (%.1fh old) instead of "
                     "start_temperature=%s",
                     k,
@@ -6684,7 +6686,7 @@ async def _resolve_live_room_start_temperatures(
                 )
             else:
                 logger.warning(
-                    "naive-mpc-optim: heater_start_temperatures[%d] not provided and live sensor "
+                    "heater_start_temperatures[%d] not provided and live sensor "
                     "'%s' is unavailable, with no recent last-known reading either; keeping "
                     "start_temperature=%s",
                     k,
@@ -6694,7 +6696,7 @@ async def _resolve_live_room_start_temperatures(
             continue
         thermal_battery["start_temperature"] = value
         logger.info(
-            "naive-mpc-optim: heater_start_temperatures[%d] not provided; using live sensor "
+            "heater_start_temperatures[%d] not provided; using live sensor "
             "'%s' = %.2f for room '%s'",
             k,
             sensor,

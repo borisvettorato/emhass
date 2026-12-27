@@ -3922,13 +3922,16 @@ async def treat_runtimeparams(
                         thermal_battery["start_temperature"] = runtimeparams[
                             "heater_start_temperatures"
                         ][k]
-                    elif set_type == "naive-mpc-optim":
+                    elif set_type in ("naive-mpc-optim", "dayahead-optim"):
                         # Not explicitly passed by the caller - mark this load so
-                        # naive_mpc_optim can fill it in from the room's live
-                        # temperature sensor (heatpump_room_temp_sensors), falling
-                        # back to today's room_auto/indoor_target_temperature
-                        # placeholder only if that read fails - see
-                        # command_line._resolve_live_room_start_temperatures.
+                        # naive_mpc_optim/dayahead_forecast_optim can fill it in
+                        # from the room's live temperature sensor
+                        # (heatpump_room_temp_sensors), falling back to today's
+                        # room_auto/indoor_target_temperature placeholder only if
+                        # that read fails - see
+                        # command_line._resolve_live_room_start_temperatures. Kept
+                        # out of perfect-optim, which plans against historical
+                        # data, not the live state "now".
                         params["passed_data"].setdefault(
                             "_mpc_live_start_temp_indices", []
                         ).append(k)

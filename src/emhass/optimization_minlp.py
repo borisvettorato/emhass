@@ -363,6 +363,22 @@ def perform_minlp_optimization(
     m.hideOutput()
     timeout = float(optim_conf.get("lp_solver_timeout", 45) or 45)
     m.setRealParam("limits/time", timeout)
+    # SCIP's own limits/gap default is 0.0 - exact global optimality, no
+    # tolerance - unlike the real MILP path's HiGHS solve, which already
+    # honours this same lp_solver_mip_rel_gap (config_defaults.json ships
+    # 0.01). Closing the last fraction of a percent of gap is often
+    # disproportionately expensive on a non-convex MINLP, so leaving this
+    # unset made every solve chase exact optimality regardless of what the
+    # real MILP path accepts, and was a real factor in hitting
+    # lp_solver_timeout on a long horizon. Mirror the same knob here.
+    mip_gap = float(optim_conf.get("lp_solver_mip_rel_gap", 0.0) or 0.0)
+    if mip_gap < 0:
+        logger.warning("lp_solver_mip_rel_gap=%s is negative, using 0 (exact optimal)", mip_gap)
+        mip_gap = 0.0
+    elif mip_gap > 1:
+        logger.warning("lp_solver_mip_rel_gap=%s exceeds 1.0 (100%%), clamping to 1.0", mip_gap)
+        mip_gap = 1.0
+    m.setRealParam("limits/gap", mip_gap)
 
     T_air = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_air_{t}") for t in range(n)]
     T_mass = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_mass_{t}") for t in range(n)]

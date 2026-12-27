@@ -20284,7 +20284,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         # question - see memory/project_emhass_nuc_oom_milp_minlp.md); what
         # this test checks is that the code path produces a feasible,
         # comfort-respecting dispatch at all, not solve speed.
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         for col in (
             "P_PV",
             "P_Load",
@@ -20373,7 +20373,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         p_load = np.full(n, 300.0)
         res = opt.perform_optimization(df, p_pv, p_load, unit_load_cost, unit_prod_price)
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         p_grid_neg = res["P_grid_neg"].to_numpy(dtype=float)
         self.assertTrue(np.all(p_grid_neg < -1.0), p_grid_neg)
 
@@ -20473,7 +20473,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         temp = res["predicted_temp_heater0"].to_numpy(dtype=float)
         # Cost-minimizing: the first half should sit near its own (lower)
         # floor, not already at the second half's higher one.
@@ -20586,7 +20586,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         splittable_on = np.flatnonzero(res["P_deferrable1"].to_numpy(dtype=float) > 1.0)
         program_on = np.flatnonzero(res["P_deferrable2"].to_numpy(dtype=float) > 1.0)
         self.assertEqual(len(splittable_on), 2)
@@ -20686,7 +20686,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         self.assertIn("P_batt", res.columns)
         self.assertIn("SOC_opt", res.columns)
         soc = res["SOC_opt"].to_numpy(dtype=float)
@@ -20791,7 +20791,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price, soc_init=soc_init
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         soc = res["SOC_opt"].to_numpy(dtype=float)
         # Frozen at the passed-in soc_init (0.25), nowhere near the unrelated
         # battery_target_state_of_charge fallback (0.5).
@@ -20892,7 +20892,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         supply = res["supply_temp_target_heater0"].to_numpy(dtype=float)
         max_step = max_ramp_c_per_h * dt_h
         max_actual_diff = np.max(np.abs(np.diff(supply)))
@@ -20993,7 +20993,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         self.assertIn("supply_temp_actual_heater0", res.columns)
         setpoint = res["supply_temp_target_heater0"].to_numpy(dtype=float)
         actual = res["supply_temp_actual_heater0"].to_numpy(dtype=float)
@@ -21166,7 +21166,7 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
             df, np.zeros(n), np.full(n, 200.0), unit_load_cost, unit_prod_price
         )
 
-        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        self.assertIn(opt.optim_status, ("Optimal", "Gaplimit", "Timelimit"))
         for col in ("q_emit_heater0", "inv_cop_heater0", "heat_on_heater0"):
             self.assertIn(col, res.columns)
 

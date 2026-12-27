@@ -13744,7 +13744,9 @@ class Optimization:
             reason = check_eligibility(self.optim_conf, self.plant_conf, self.costfun)
             if reason is not None:
                 raise ValueError(reason)
-            return perform_minlp_optimization(self, data_opt, p_pv, p_load, unit_load_cost, unit_prod_price)
+            return perform_minlp_optimization(
+                self, data_opt, p_pv, p_load, unit_load_cost, unit_prod_price, soc_init=soc_init
+            )
         kwargs = {
             "soc_init": soc_init,
             "soc_final": soc_final,

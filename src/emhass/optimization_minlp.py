@@ -26,9 +26,10 @@ battery on a single non-hybrid inverter with none of the real MILP's optional
 battery extras (ramp-rate dynamics, self-discharge, SOC-dependent charge
 derating, availability windows - see ``_check_battery_eligibility``).
 ``check_eligibility`` enforces all of this and returns a clear reason string
-instead of ever silently falling back to the MILP path. No live current-SOC
-reading reaches this function's signature (unlike the real MILP path's
-``soc_init`` parameter) - ``battery_target_state_of_charge`` stands in for it.
+instead of ever silently falling back to the MILP path. ``perform_minlp_optimization``
+accepts the same ``soc_init`` live-SOC passthrough the real MILP path's
+``perform_optimization`` does; ``battery_target_state_of_charge`` is only the
+fallback when the caller passes no live reading (``soc_init=None``).
 
 Deferrable loads other than the room match the real MILP's own
 ``param_target_energy`` semantics: a total-energy requirement with no
@@ -278,11 +279,18 @@ def perform_minlp_optimization(
     p_load: np.ndarray,
     unit_load_cost: np.ndarray,
     unit_prod_price: np.ndarray,
+    soc_init: float | list | None = None,
 ) -> pd.DataFrame:
     """Build and solve the scoped single-room problem; returns a DataFrame in
     the same column shape ``_perform_optimization_locked`` produces for the
     columns this scope touches (additive-only elsewhere - AGENTS.md Section 3
-    rule 5)."""
+    rule 5).
+
+    ``soc_init`` is the same live-SOC passthrough the real MILP path's
+    ``perform_optimization`` already accepts (a bare float, or a one-element
+    list under the single-battery calling convention); ``None`` falls back to
+    ``battery_target_state_of_charge`` exactly as before.
+    """
     from pyscipopt import Model, quicksum
 
     optim_conf, plant_conf = opt.optim_conf, opt.plant_conf
@@ -290,6 +298,8 @@ def perform_minlp_optimization(
     reason = check_eligibility(optim_conf, plant_conf, opt.costfun)
     if reason is not None:
         raise ValueError(reason)
+    if isinstance(soc_init, (list, tuple)):
+        soc_init = soc_init[0] if soc_init else None
 
     k_room = _weather_curve_room_indices(optim_conf)[0]
     hc = optim_conf["def_load_config"][k_room]["thermal_battery"]
@@ -622,16 +632,19 @@ def perform_minlp_optimization(
         eff_chg = float(plant_conf.get("battery_charge_efficiency", 1.0) or 1.0)
         soc_min = float(plant_conf.get("battery_minimum_state_of_charge", 0.0) or 0.0)
         soc_max = float(plant_conf.get("battery_maximum_state_of_charge", 1.0) or 1.0)
-        # No live current-SOC reading reaches this function's signature (unlike
-        # the real MILP path's soc_init parameter) - target SOC is the best
-        # available stand-in; document this as an approximation if it matters.
-        soc_init = float(plant_conf.get("battery_target_state_of_charge", soc_min) or soc_min)
+        # soc_init is the live-SOC passthrough from the real MILP path's own
+        # soc_init parameter (see command_line._resolve_live_soc_init); fall
+        # back to the configured target SOC only when no live reading reached
+        # this call (e.g. the caller never resolved one).
+        soc_init_value = (
+            float(soc_init) if soc_init is not None else float(plant_conf.get("battery_target_state_of_charge", soc_min) or soc_min)
+        )
         min_energy, max_energy = soc_min * cap, soc_max * cap
 
         p_sto_pos = [m.addVar(lb=0.0, ub=eff_dis * max_dis, name=f"batt_dis_{t}") for t in range(n)]
         p_sto_neg = [m.addVar(lb=-(1.0 / eff_chg) * max_chg, ub=0.0, name=f"batt_chg_{t}") for t in range(n)]
         batt_dis_bin = [m.addVar(vtype="B", name=f"batt_E_{t}") for t in range(n)]
-        soc_prev = soc_init * cap
+        soc_prev = soc_init_value * cap
         for t in range(n):
             m.addCons(p_sto_pos[t] <= eff_dis * max_dis * batt_dis_bin[t])
             m.addCons(p_sto_neg[t] >= -(1.0 / eff_chg) * max_chg * (1 - batt_dis_bin[t]))
@@ -703,10 +716,14 @@ def perform_minlp_optimization(
         eff_dis = float(plant_conf.get("battery_discharge_efficiency", 1.0) or 1.0)
         eff_chg = float(plant_conf.get("battery_charge_efficiency", 1.0) or 1.0)
         soc_min = float(plant_conf.get("battery_minimum_state_of_charge", 0.0) or 0.0)
-        soc_init = float(plant_conf.get("battery_target_state_of_charge", soc_min) or soc_min)
+        soc_init_value = (
+            float(soc_init) if soc_init is not None else float(plant_conf.get("battery_target_state_of_charge", soc_min) or soc_min)
+        )
         power_flow_val = sol_val(p_sto_pos) * (1.0 / eff_dis) + sol_val(p_sto_neg) * eff_chg
         energy_change_val = power_flow_val * dt_h
-        opt_tp["SOC_opt"] = soc_init - (np.cumsum(energy_change_val) / cap) if cap > 0 else soc_init
+        opt_tp["SOC_opt"] = (
+            soc_init_value - (np.cumsum(energy_change_val) / cap) if cap > 0 else soc_init_value
+        )
 
     opt_tp["unit_load_cost"] = unit_load_cost
     opt_tp["unit_prod_price"] = unit_prod_price

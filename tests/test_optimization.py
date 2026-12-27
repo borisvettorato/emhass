@@ -20631,6 +20631,101 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_soc_init_passthrough(self):
+        """perform_optimization's soc_init kwarg (the real MILP path's live-SOC
+        passthrough) must reach perform_minlp_optimization too, not only the
+        static battery_target_state_of_charge fallback. This module's own
+        cost function has no term for cycling the battery itself (no
+        battery_stress_cost analogue), so a battery that is free to move
+        would always drain to cover the load rather than import from grid -
+        that would confound a "stays flat" check. Pinning both power limits
+        to 0 instead freezes the SOC chain at whatever initial SOC was
+        actually used, isolating exactly which one that was."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)  # mild - keeps the room's own heat_on out of this test
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 1
+        self.plant_conf["number_of_inverters"] = 1
+        self.plant_conf["inverter_is_hybrid"] = False
+        self.plant_conf["battery_nominal_energy_capacity"] = 2000.0
+        # Both pinned to 0: the battery cannot move at all, so SOC_opt stays
+        # exactly at whichever initial SOC was actually used throughout.
+        self.plant_conf["battery_discharge_power_max"] = 0.0
+        self.plant_conf["battery_charge_power_max"] = 0.0
+        self.plant_conf["battery_discharge_efficiency"] = 0.95
+        self.plant_conf["battery_charge_efficiency"] = 0.95
+        self.plant_conf["battery_minimum_state_of_charge"] = 0.1
+        self.plant_conf["battery_maximum_state_of_charge"] = 0.9
+        # Deliberately different from the soc_init passed below, so a run that
+        # silently fell back to this value instead is caught.
+        self.plant_conf["battery_target_state_of_charge"] = 0.5
+        self.plant_conf["battery_self_discharge_power"] = 0.0
+        self.plant_conf["battery_charge_power_derating"] = []
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = True
+        self.optim_conf["set_battery_dynamic"] = False
+        self.optim_conf["set_nodischarge_to_grid"] = True
+        self.optim_conf["set_nocharge_from_grid"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = np.full(n, 0.20)
+        unit_prod_price = np.full(n, 0.05)
+        soc_init = 0.25
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price, soc_init=soc_init
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        soc = res["SOC_opt"].to_numpy(dtype=float)
+        # Frozen at the passed-in soc_init (0.25), nowhere near the unrelated
+        # battery_target_state_of_charge fallback (0.5).
+        np.testing.assert_allclose(soc, soc_init, atol=1e-6)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_supply_temp_ramp_limit(self):
         """heating_curve["max_ramp_c_per_h"] (this module's own addition - a
         real heat pump cannot jump its flow temperature instantly) must cap

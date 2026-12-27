@@ -20306,6 +20306,80 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_exports_pv_surplus_to_grid(self):
+        """A PV surplus with no battery to absorb it must be exportable, not
+        infeasible. p_grid_neg (export) was created via
+        m.addVar(ub=0.0, ...) with no explicit lb - pyscipopt's addVar
+        defaults lb to 0.0, not -infinity, so without an explicit negative
+        lb that variable was silently pinned to exactly 0, forbidding any
+        export at all. This went unnoticed by every other test here because
+        each one either kept PV at 0 or had a battery able to absorb the
+        full surplus - this fixture instead gives PV a clear, unabsorbable
+        surplus over a flat load with no battery, which must now export
+        rather than fail."""
+        n = 48
+        outdoor_temps = np.full(n, 10.0)
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 20.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = True
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = np.full(n, 0.20)
+        unit_prod_price = np.full(n, 0.05)
+        p_pv = np.full(n, 2000.0)  # well above the flat load, with no battery to absorb it
+        p_load = np.full(n, 300.0)
+        res = opt.perform_optimization(df, p_pv, p_load, unit_load_cost, unit_prod_price)
+
+        self.assertIn(opt.optim_status, ("Optimal", "Timelimit"))
+        p_grid_neg = res["P_grid_neg"].to_numpy(dtype=float)
+        self.assertTrue(np.all(p_grid_neg < -1.0), p_grid_neg)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_honors_per_step_min_temperatures(self):
         """A non-flat min_temperatures list must be honored per step, not
         collapsed to one scalar. Previously perform_minlp_optimization did

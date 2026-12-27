@@ -657,7 +657,14 @@ def perform_minlp_optimization(
                 m.addCons(p_sto_neg[t] + float(p_pv[t]) >= 0)
 
     p_grid_pos = [m.addVar(lb=0.0, name=f"p_grid_pos_{t}") for t in range(n)]
-    p_grid_neg = [m.addVar(ub=0.0, name=f"p_grid_neg_{t}") for t in range(n)]
+    # pyscipopt's addVar defaults lb to 0.0, not -infinity - without this
+    # explicit lb, p_grid_neg (export, meant to range over every negative
+    # number up to -max_to_grid below) was pinned to exactly 0 by that
+    # default, silently forbidding the model from ever exporting to the
+    # grid at all. The real cap is the big-M constraint right below
+    # (-p_grid_neg[t] <= max_to_grid * (1 - grid_dir[t])); this lb only
+    # needs to stop cutting off every negative value before that.
+    p_grid_neg = [m.addVar(lb=-float("inf"), ub=0.0, name=f"p_grid_neg_{t}") for t in range(n)]
     grid_dir = [m.addVar(vtype="B", name=f"grid_dir_{t}") for t in range(n)]
     max_from_grid = float(plant_conf.get("maximum_power_from_grid", 9000) or 9000)
     max_to_grid = float(plant_conf.get("maximum_power_to_grid", 9000) or 9000)

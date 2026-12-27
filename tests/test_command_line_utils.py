@@ -29,13 +29,16 @@ from emhass.command_line import (
     OptimizationCacheKey,
     SetupContext,
     _apply_df_freq_horizon,
+    _apply_dynamic_price_markup,
     _get_closest_index,
     _label_day_profile,
     _load_opt_res_latest,
+    _parse_dynamic_price_sensor_attrs,
     _persist_rc_hidden_state,
     _prepare_dayahead_optim,
     _publish_and_update_freq,
     _publish_from_saved_entities,
+    _resolve_dynamic_price_sensor_chain,
     _resolve_live_room_start_temperatures,
     _resolve_live_soc_init,
     _resolve_load_profiles,
@@ -3763,6 +3766,142 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             "continual_publish cycle failed; retrying next interval",
             logger.error.call_args[0][0],
         )
+
+
+class TestDynamicPriceSensorChain(unittest.IsolatedAsyncioTestCase):
+    """dynamic_price_sensor_chain (load_cost_forecast_method/
+    production_price_forecast_method == "sensor_chain"): per-integration
+    schema parsing, the waterfall merge across the chain, and the buy/sell
+    markup+VAT formula."""
+
+    def test_parse_entsoe_style(self):
+        attrs = {
+            "prices": [
+                {"time": "2026-01-01T00:00:00+00:00", "price": 0.10},
+                {"time": "2026-01-01T00:15:00+00:00", "price": 0.11},
+            ]
+        }
+        ts, vals = _parse_dynamic_price_sensor_attrs(attrs)
+        self.assertEqual(len(ts), 2)
+        self.assertListEqual(list(vals), [0.10, 0.11])
+        self.assertEqual(ts[0], pd.Timestamp("2026-01-01T00:00:00", tz="UTC"))
+
+    def test_parse_nordpool_style_combines_today_and_tomorrow(self):
+        attrs = {
+            "raw_today": [
+                {
+                    "start": "2026-01-01T00:00:00+00:00",
+                    "end": "2026-01-01T00:15:00+00:00",
+                    "value": 0.20,
+                }
+            ],
+            "raw_tomorrow": [
+                {
+                    "start": "2026-01-02T00:00:00+00:00",
+                    "end": "2026-01-02T00:15:00+00:00",
+                    "value": 0.25,
+                }
+            ],
+        }
+        ts, vals = _parse_dynamic_price_sensor_attrs(attrs)
+        self.assertEqual(len(ts), 2)
+        self.assertListEqual(list(vals), [0.20, 0.25])
+
+    def test_parse_epex_style_expands_flat_array_at_900s_step(self):
+        start_epoch = int(pd.Timestamp("2026-01-01T00:00:00", tz="UTC").timestamp())
+        attrs = {"s": [start_epoch], "t": [0.30, 0.31, 0.32]}
+        ts, vals = _parse_dynamic_price_sensor_attrs(attrs)
+        self.assertEqual(len(ts), 3)
+        self.assertEqual(ts[1], pd.Timestamp("2026-01-01T00:15:00", tz="UTC"))
+        self.assertListEqual(list(vals), [0.30, 0.31, 0.32])
+
+    def test_parse_unrecognized_attrs_returns_none(self):
+        ts, vals = _parse_dynamic_price_sensor_attrs({"some_other_attr": 1})
+        self.assertIsNone(ts)
+        self.assertIsNone(vals)
+
+    def test_apply_dynamic_price_markup_buy_and_sell(self):
+        raw = [0.10, 0.20]
+        buy = _apply_dynamic_price_markup(raw, 0.05, 1.21)
+        sell = _apply_dynamic_price_markup(raw, -0.02, 1.21)
+        self.assertAlmostEqual(buy[0], (0.10 + 0.05) * 1.21, places=5)
+        self.assertAlmostEqual(sell[0], (0.10 - 0.02) * 1.21, places=5)
+
+    async def test_resolve_dynamic_price_sensor_chain_waterfall_across_two_entities(self):
+        # entso-e covers the first 2 steps; Nord Pool continues from there -
+        # each tier extends coverage, it does not override/merge by timestamp.
+        start = pd.Timestamp("2026-01-01T00:00:00", tz="Europe/Amsterdam")
+        fcst = Mock()
+        fcst.forecast_dates = pd.date_range(start, periods=4, freq="15min")
+        fcst.freq = pd.Timedelta(minutes=15)
+        payloads = {
+            "sensor.entsoe": {
+                "attributes": {
+                    "prices": [
+                        {"time": start.isoformat(), "price": 0.10},
+                        {"time": (start + pd.Timedelta(minutes=15)).isoformat(), "price": 0.11},
+                    ]
+                }
+            },
+            "sensor.nordpool": {
+                "attributes": {
+                    "raw_today": [
+                        {"start": (start + pd.Timedelta(minutes=30)).isoformat(), "value": 0.20},
+                        {"start": (start + pd.Timedelta(minutes=45)).isoformat(), "value": 0.21},
+                    ]
+                }
+            },
+        }
+        rh = Mock()
+        rh.get_entity_state_and_attributes = AsyncMock(side_effect=lambda e: payloads[e])
+        optim_conf = {"dynamic_price_sensor_chain": "sensor.entsoe, sensor.nordpool"}
+        result = await _resolve_dynamic_price_sensor_chain(rh, fcst, optim_conf, logger)
+        self.assertEqual(result, [0.10, 0.11, 0.20, 0.21])
+
+    async def test_resolve_dynamic_price_sensor_chain_insufficient_coverage_returns_none(self):
+        start = pd.Timestamp("2026-01-01T00:00:00", tz="Europe/Amsterdam")
+        fcst = Mock()
+        fcst.forecast_dates = pd.date_range(start, periods=4, freq="15min")
+        fcst.freq = pd.Timedelta(minutes=15)
+        rh = Mock()
+        rh.get_entity_state_and_attributes = AsyncMock(
+            return_value={"attributes": {"prices": [{"time": start.isoformat(), "price": 0.10}]}}
+        )
+        optim_conf = {"dynamic_price_sensor_chain": "sensor.entsoe"}
+        result = await _resolve_dynamic_price_sensor_chain(rh, fcst, optim_conf, logger)
+        self.assertIsNone(result)
+
+    async def test_resolve_dynamic_price_sensor_chain_empty_chain_returns_none(self):
+        fcst = Mock()
+        fcst.forecast_dates = pd.date_range(
+            "2026-01-01", periods=4, freq="15min", tz="Europe/Amsterdam"
+        )
+        fcst.freq = pd.Timedelta(minutes=15)
+        rh = Mock()
+        result = await _resolve_dynamic_price_sensor_chain(rh, fcst, {}, logger)
+        self.assertIsNone(result)
+
+    async def test_resolve_dynamic_price_sensor_chain_skips_unavailable_entity(self):
+        start = pd.Timestamp("2026-01-01T00:00:00", tz="Europe/Amsterdam")
+        fcst = Mock()
+        fcst.forecast_dates = pd.date_range(start, periods=2, freq="15min")
+        fcst.freq = pd.Timedelta(minutes=15)
+        payloads = {
+            "sensor.missing": None,
+            "sensor.entsoe": {
+                "attributes": {
+                    "prices": [
+                        {"time": start.isoformat(), "price": 0.10},
+                        {"time": (start + pd.Timedelta(minutes=15)).isoformat(), "price": 0.11},
+                    ]
+                }
+            },
+        }
+        rh = Mock()
+        rh.get_entity_state_and_attributes = AsyncMock(side_effect=lambda e: payloads[e])
+        optim_conf = {"dynamic_price_sensor_chain": "sensor.missing, sensor.entsoe"}
+        result = await _resolve_dynamic_price_sensor_chain(rh, fcst, optim_conf, logger)
+        self.assertEqual(result, [0.10, 0.11])
 
 
 class TestCommandLineTimezoneLogic(unittest.IsolatedAsyncioTestCase):

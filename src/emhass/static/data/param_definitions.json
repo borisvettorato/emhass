@@ -827,11 +827,12 @@
   "Tariff": {
     "load_cost_forecast_method": {
       "friendly_name": "Load cost method",
-      "Description": "Define the method that will be used for load cost forecast. The options are ‘hp_hc_periods’ for peak and non-peak hours contracts, and ‘csv’ to load custom cost from CSV file.",
+      "Description": "Define the method that will be used for load cost forecast. The options are ‘hp_hc_periods’ for peak and non-peak hours contracts, ‘csv’ to load custom cost from CSV file, and ‘sensor_chain’ to read a live dynamic price automatically from dynamic_price_sensor_chain (entso-e/Nord Pool/epex_price_prediction), with dynamic_price_buy_markup/dynamic_price_buy_vat_factor applied.",
       "input": "select",
       "select_options": [
         "hp_hc_periods",
-        "csv"
+        "csv",
+        "sensor_chain"
       ],
       "default_value": "hp_hc_periods",
       "unit": "none"
@@ -887,11 +888,12 @@
     },
     "production_price_forecast_method": {
       "friendly_name": "PV power production price forecast method",
-      "Description": "Define the method that will be used for PV power production price forecast. This is the price that is paid by the utility for energy injected into the grid. The options are ‘constant’ for a constant fixed value or ‘csv’ to load custom price forecasts from a CSV file.",
+      "Description": "Define the method that will be used for PV power production price forecast. This is the price that is paid by the utility for energy injected into the grid. The options are ‘constant’ for a constant fixed value, ‘csv’ to load custom price forecasts from a CSV file, and ‘sensor_chain’ to read a live dynamic price automatically from dynamic_price_sensor_chain (entso-e/Nord Pool/epex_price_prediction), with dynamic_price_sell_markup/dynamic_price_sell_vat_factor applied.",
       "input": "select",
       "select_options": [
         "constant",
-        "csv"
+        "csv",
+        "sensor_chain"
       ],
       "default_value": "constant",
       "unit": "none"
@@ -904,6 +906,53 @@
       "unit": "¤/kWh",
       "requires": {
         "production_price_forecast_method": "constant"
+      }
+    },
+    "dynamic_price_sensor_chain": {
+      "friendly_name": "Dynamic price sensor chain",
+      "Description": "Comma-separated, priority-ordered list of Home Assistant entity_ids to read a live dynamic market price from, shared by load_cost_forecast_method and production_price_forecast_method when either is 'sensor_chain' (e.g. sensor.average_electricity_price,sensor.nordpool_kwh_nl_eur_3_10_021,sensor.epex_price_prediction). Each entity's schema is auto-detected from its own attributes (entso-e 'prices', Nord Pool 'raw_today'/'raw_tomorrow', or epex_price_prediction 's'/'t'); each one in the chain extends the horizon beyond whatever the earlier entities did not already cover, not a fallback-if-unavailable chain.",
+      "input": "string",
+      "default_value": "",
+      "unit": "none"
+    },
+    "dynamic_price_buy_markup": {
+      "friendly_name": "Dynamic price buy-side markup",
+      "Description": "Added to the raw dynamic_price_sensor_chain market price before VAT, for load_cost_forecast_method 'sensor_chain' (e.g. a supplier's purchase fee plus energy tax). 0 (default) applies no markup.",
+      "input": "float",
+      "default_value": 0.0,
+      "unit": "¤/kWh",
+      "requires": {
+        "load_cost_forecast_method": "sensor_chain"
+      }
+    },
+    "dynamic_price_sell_markup": {
+      "friendly_name": "Dynamic price sell-side markup",
+      "Description": "Subtracted from the raw dynamic_price_sensor_chain market price before VAT, for production_price_forecast_method 'sensor_chain' (e.g. a supplier's feed-in fee). 0 (default) applies no deduction.",
+      "input": "float",
+      "default_value": 0.0,
+      "unit": "¤/kWh",
+      "requires": {
+        "production_price_forecast_method": "sensor_chain"
+      }
+    },
+    "dynamic_price_buy_vat_factor": {
+      "friendly_name": "Dynamic price buy-side VAT factor",
+      "Description": "Multiplies the (market price + dynamic_price_buy_markup) for load_cost_forecast_method 'sensor_chain' (e.g. 1.21 for 21% VAT). 1.0 (default) applies no VAT.",
+      "input": "float",
+      "default_value": 1.0,
+      "unit": "none",
+      "requires": {
+        "load_cost_forecast_method": "sensor_chain"
+      }
+    },
+    "dynamic_price_sell_vat_factor": {
+      "friendly_name": "Dynamic price sell-side VAT factor",
+      "Description": "Multiplies the (market price - dynamic_price_sell_markup) for production_price_forecast_method 'sensor_chain' (e.g. 1.21 for 21% VAT). 1.0 (default) applies no VAT.",
+      "input": "float",
+      "default_value": 1.0,
+      "unit": "none",
+      "requires": {
+        "production_price_forecast_method": "sensor_chain"
       }
     },
     "capacity_cost_per_kw": {

@@ -93,7 +93,10 @@ not a drop-in substitute for the MILP default.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -270,6 +273,69 @@ def _solar_gain_arrays(
     window_solar_convective = (1.0 - rc_params["window_solar_radiative_fraction"]) * window_solar_total
     window_solar_radiative = rc_params["window_solar_radiative_fraction"] * window_solar_total
     return outdoor, wall_target, (window_solar_convective, window_solar_radiative)
+
+
+def _log_scip_time_breakdown(m, logger: logging.Logger) -> None:
+    """Best-effort breakdown of where optimize() actually spent its solving
+    time, beyond the single presolving_time/solving_time totals already
+    logged by the caller - aggregated from SCIP's own full statistics dump
+    (Model.writeStatisticsJson), which reports time per individual plugin
+    (each heuristic, each separator/cut, each propagator, each branching
+    rule) rather than per phase. Answers "where does the time go" when a
+    solve is slow: e.g. mostly LP re-solves at B&B nodes vs. mostly
+    primal heuristics vs. mostly cut separation. Never raises and never
+    blocks the real result - this is diagnostic logging only, written to
+    and read back from a throwaway temp file because pyscipopt only exposes
+    this breakdown via a file write, not a return value.
+    """
+    try:
+        fd, path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        try:
+            m.writeStatisticsJson(path)
+            with open(path, encoding="utf-8") as f:
+                stats = json.load(f)
+        finally:
+            os.remove(path)
+
+        def _plugin_time_sum(section: dict) -> float:
+            total = 0.0
+            for entry in (section.get("plugins") or {}).values():
+                for key in ("time", "exec_time", "total_time"):
+                    if key in entry:
+                        total += float(entry[key])
+                        break
+            return total
+
+        lp_section = stats.get("lp") or {}
+        lp_time = sum(
+            float((lp_section.get(name) or {}).get("time", 0.0))
+            for name in (
+                "primal_lp",
+                "dual_lp",
+                "barrier_lp",
+                "lex_dual_lp",
+                "resolve_lp",
+                "strongbranch_lp",
+                "strongbranch_root_lp",
+                "conflict_lp",
+            )
+        )
+        heuristics_time = _plugin_time_sum(stats.get("heuristics") or {})
+        separation_time = _plugin_time_sum(stats.get("separator") or {})
+        propagation_time = _plugin_time_sum(stats.get("propagator") or {})
+        branching_time = _plugin_time_sum(stats.get("branchrules") or {})
+        logger.info(
+            "minlp_scip: time breakdown - LP %.2fs, heuristics %.2fs, "
+            "separation %.2fs, propagation %.2fs, branching %.2fs",
+            lp_time,
+            heuristics_time,
+            separation_time,
+            propagation_time,
+            branching_time,
+        )
+    except Exception:  # pragma: no cover - diagnostics only, never fatal
+        logger.debug("minlp_scip: time breakdown unavailable", exc_info=True)
 
 
 def perform_minlp_optimization(
@@ -742,6 +808,7 @@ def perform_minlp_optimization(
         dual_str,
         m.getNTotalNodes(),
     )
+    _log_scip_time_breakdown(m, logger)
 
     idx = data_opt.index
     opt_tp = pd.DataFrame(index=idx)

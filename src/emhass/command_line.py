@@ -2983,6 +2983,36 @@ async def _set_input_data_dict(
             logger,
             get_data_from_file=get_data_from_file,
         )
+        # load_cost_forecast_method/production_price_forecast_method ==
+        # "sensor_chain": resolve the live dynamic-price chain here (this
+        # function is already async and fcst.forecast_dates is now known,
+        # unlike inside get_load_cost_forecast/get_prod_price_forecast,
+        # which are sync and have ~40 existing sync call sites across the
+        # test suite) and hand it to those two methods as if it had been
+        # pushed as a plain "list" runtimeparam - reusing their existing,
+        # already-tested length-validation/alignment logic unchanged.
+        needs_buy_sensor_chain = optim_conf.get("load_cost_forecast_method") == "sensor_chain"
+        needs_sell_sensor_chain = (
+            optim_conf.get("production_price_forecast_method") == "sensor_chain"
+        )
+        if needs_buy_sensor_chain or needs_sell_sensor_chain:
+            raw_prices = await _resolve_dynamic_price_sensor_chain(rh, fcst, optim_conf, logger)
+            if raw_prices is None:
+                return False
+            if needs_buy_sensor_chain:
+                markup = float(optim_conf.get("dynamic_price_buy_markup", 0.0) or 0.0)
+                vat = float(optim_conf.get("dynamic_price_buy_vat_factor", 1.0) or 1.0)
+                fcst.params["passed_data"]["load_cost_forecast"] = _apply_dynamic_price_markup(
+                    raw_prices, markup, vat
+                )
+                optim_conf["load_cost_forecast_method"] = "list"
+            if needs_sell_sensor_chain:
+                markup = float(optim_conf.get("dynamic_price_sell_markup", 0.0) or 0.0)
+                vat = float(optim_conf.get("dynamic_price_sell_vat_factor", 1.0) or 1.0)
+                fcst.params["passed_data"]["prod_price_forecast"] = _apply_dynamic_price_markup(
+                    raw_prices, -markup, vat
+                )
+                optim_conf["production_price_forecast_method"] = "list"
         if set_type in actions_skip_optim_cache:
             opt = None
             logger.debug(f"Skipping OptimizationCache for action: {set_type}")
@@ -3631,6 +3661,124 @@ def _resolve_room_temp_entity_lists(
         if name and candidates:
             entity_lists[name] = candidates
     return entity_lists
+
+
+def _parse_dynamic_price_sensor_attrs(
+    attrs: dict,
+) -> tuple[pd.DatetimeIndex, np.ndarray] | tuple[None, None]:
+    """One HA price sensor's own attributes -> (UTC timestamps, raw prices),
+    auto-detected from which attributes are present - the three integrations
+    dynamic_price_sensor_chain supports today:
+      - "prices": [{"time": iso, "price": float}, ...] (entso-e style)
+      - "raw_today"/"raw_tomorrow": [{"start": iso, "value": float}, ...]
+        (Nord Pool style)
+      - "s" + "t": s[0] = start epoch (seconds), t = a flat array at a fixed
+        900-second step (epex_price_prediction style)
+    (None, None) if the payload matches none of them (sensor not yet ready,
+    wrong entity, or an integration this chain does not support)."""
+    prices = attrs.get("prices")
+    if prices:
+        ts = pd.DatetimeIndex(pd.to_datetime([p["time"] for p in prices], utc=True))
+        vals = np.array([float(p["price"]) for p in prices])
+        return ts, vals
+    raw = (attrs.get("raw_today") or []) + (attrs.get("raw_tomorrow") or [])
+    if raw:
+        ts = pd.DatetimeIndex(pd.to_datetime([p["start"] for p in raw], utc=True))
+        vals = np.array([float(p["value"]) for p in raw])
+        return ts, vals
+    s_list, t_list = attrs.get("s"), attrs.get("t")
+    if s_list and t_list:
+        start_epoch = pd.Timestamp(int(s_list[0]), unit="s", tz="UTC")
+        ts = pd.DatetimeIndex(
+            start_epoch + pd.to_timedelta(np.arange(len(t_list)) * 900, unit="s")
+        )
+        vals = np.array([float(v) for v in t_list])
+        return ts, vals
+    return None, None
+
+
+async def _resolve_dynamic_price_sensor_chain(
+    rh: RetrieveHass, fcst, optim_conf: dict, logger: logging.Logger
+) -> list[float] | None:
+    """Combined raw market-price series for dynamic_price_sensor_chain, one
+    value per fcst.forecast_dates step - the same waterfall the user's own
+    emhass_push_price_forecast/emhass_push_mpc_forecast HA scripts already
+    compute and push manually via runtimeparams every day, reimplemented
+    here so load_cost_forecast_method/production_price_forecast_method ==
+    "sensor_chain" gets the same real dynamic price automatically, including
+    from the add-on's own manual-test page (which never goes through those
+    scripts). dynamic_price_sensor_chain is a comma-separated, priority-
+    ordered list of entity_ids (same convention as
+    heatpump_room_temp_sensors/_resolve_room_temp_entity_lists): each is read
+    via its live current state+attributes (_parse_dynamic_price_sensor_attrs
+    detects its schema), and contributes a contiguous *count* of its own
+    points to extend whatever the earlier entities in the chain did not
+    already cover - not a per-point timestamp merge. This assumes entso-e/
+    Nord Pool points are already one optimization_time_step apart (true for
+    both integrations' current 15-minute settlement-period data, and the
+    same assumption the existing HA scripts already make).
+
+    :return: Exactly len(fcst.forecast_dates) raw prices (before markup/VAT -
+        see _apply_dynamic_price_markup), or None if the chain's combined
+        coverage falls short (logged as an error, same posture as any other
+        invalid/short forecast input - the cycle fails before the solver).
+    """
+    entity_chain = [
+        e.strip()
+        for e in str(optim_conf.get("dynamic_price_sensor_chain") or "").split(",")
+        if e.strip()
+    ]
+    horizon_steps = len(fcst.forecast_dates)
+    if not entity_chain:
+        logger.error(
+            "load_cost_forecast_method/production_price_forecast_method 'sensor_chain' "
+            "needs dynamic_price_sensor_chain set to at least one entity_id."
+        )
+        return None
+    step = fcst.freq
+    start_ts = fcst.forecast_dates[0]
+    values: list[float] = []
+    for entity_id in entity_chain:
+        if len(values) >= horizon_steps:
+            break
+        payload = await rh.get_entity_state_and_attributes(entity_id)
+        if payload is None:
+            logger.warning("dynamic_price_sensor_chain: '%s' is unavailable, skipping", entity_id)
+            continue
+        tier_ts, tier_vals = _parse_dynamic_price_sensor_attrs(payload.get("attributes") or {})
+        if tier_ts is None or len(tier_ts) == 0:
+            logger.warning(
+                "dynamic_price_sensor_chain: '%s' has none of the supported price "
+                "attributes (prices / raw_today+raw_tomorrow / s+t), skipping",
+                entity_id,
+            )
+            continue
+        cutoff = (start_ts + len(values) * step).tz_convert("UTC")
+        start_idx = int(tier_ts.searchsorted(cutoff))
+        needed = horizon_steps - len(values)
+        values.extend(float(v) for v in tier_vals[start_idx : start_idx + needed])
+    if len(values) < horizon_steps:
+        logger.error(
+            "dynamic_price_sensor_chain covered only %d of the %d required steps across "
+            "%s - add an earlier-coverage sensor or extend the chain.",
+            len(values),
+            horizon_steps,
+            entity_chain,
+        )
+        return None
+    return values[:horizon_steps]
+
+
+def _apply_dynamic_price_markup(
+    raw_prices: list[float], markup: float, vat_factor: float
+) -> list[float]:
+    """(raw + markup) * vat_factor per step - the buy side's formula with
+    markup >= 0 added (import fees/taxes), or the sell side's with markup
+    passed negated (a deduction before VAT) - mirrors the exact arithmetic
+    the user's own emhass_push_price_forecast/emhass_push_mpc_forecast
+    scripts already apply (inkoopvergoeding+energiebelasting added for buy,
+    verkoopkosten subtracted for sell, both then multiplied by btw)."""
+    return [round((p + markup) * vat_factor, 5) for p in raw_prices]
 
 
 def _resolve_room_blind_entity_map(optim_conf: dict, retrieve_hass_conf: dict) -> dict[str, str]:

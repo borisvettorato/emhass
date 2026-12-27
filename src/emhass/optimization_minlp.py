@@ -420,10 +420,29 @@ def perform_minlp_optimization(
     emit_alpha = float(np.clip(dt_h / max(tau_emit, 1e-6), 0.0, 1.0))
     mass_alpha = float(np.clip(dt_h / max(mass_tau, 1e-6), 0.0, 1.0))
     wall_alpha = float(np.clip(dt_h / max(wall_tau, 1e-6), 0.0, 1.0))
-    # Q_emit is an EMA of emit_raw (below), itself bounded by _BIG_M_DELTA_SUPPLY,
+    # h (below) is delta_supply = supply_actual - T_air[t-1], clipped to >= 0 -
+    # it can never legitimately exceed max_supply (supply's own ceiling) minus
+    # the lowest T_air is ever allowed to be. That floor is min_temp_arr's own
+    # minimum for every t >= 1 (T_air[t] >= min_temp_arr[t] is a hard
+    # constraint there) - but NOT for t=0, which is simply set to
+    # start_temperature with no min/max check (a real cold room can start
+    # below its own configured comfort floor, which is exactly why heating is
+    # needed) - so the true floor is the lower of the two. This replaces the
+    # flat, generic _BIG_M_DELTA_SUPPLY=150 with a bound derived from THIS
+    # call's own config - always at least as tight, never tighter than
+    # actually valid (min() with the generic constant is pure defensive
+    # insurance, not expected to ever bind). Confirmed via minlp_scip's own
+    # solve-time breakdown (LP/heuristics/propagation together over 90% of a
+    # 180s timelimit solve on real data) that a looser-than-necessary bound
+    # here measurably slows every downstream constraint that scales off it
+    # (h/emit_raw/qemit_scaled/heat_rate_total/Q_emit's own EMA, via
+    # q_emit_ub below).
+    lowest_t_air_floor = min(float(np.min(min_temp_arr)), start_temperature)
+    big_m_delta_supply = min(max_supply - lowest_t_air_floor, _BIG_M_DELTA_SUPPLY)
+    # Q_emit is an EMA of emit_raw (below), itself bounded by big_m_delta_supply,
     # so that same bound is already valid here - a convex combination of
     # values <= X is itself <= X.
-    q_emit_ub = _BIG_M_DELTA_SUPPLY
+    q_emit_ub = big_m_delta_supply
 
     m = Model("weather_curve_minlp")
     m.hideOutput()
@@ -489,7 +508,13 @@ def perform_minlp_optimization(
 
     heat_on = [m.addVar(vtype="B", name=f"heat_on_{t}") for t in range(n)]
     inv_cop = [m.addVar(lb=_MIN_INV_COP, ub=_MAX_INV_COP, name=f"inv_cop_{t}") for t in range(n)]
-    elec_hp = [m.addVar(lb=0.0, ub=_ELEC_HP_UB_W, name=f"elec_hp_{t}") for t in range(n)]
+    # nominal_power_hp (validated > 0 above) is the real configured heat pump
+    # rating - a 2x margin above it (for defrost/COP-sensitivity transients)
+    # is still far tighter than the generic _ELEC_HP_UB_W=20000 for any real
+    # residential unit, and min() keeps it at least as safe as before for an
+    # unusually large configured plant.
+    elec_hp_ub = min(2.0 * nominal_power_hp, _ELEC_HP_UB_W)
+    elec_hp = [m.addVar(lb=0.0, ub=elec_hp_ub, name=f"elec_hp_{t}") for t in range(n)]
 
     # Optional minimum on/off time for heat_on itself - real heat pump
     # anti-short-cycle protection (the same concept the real MILP already
@@ -519,7 +544,7 @@ def perform_minlp_optimization(
         m.addCons(inv_cop[t] * (carnot_eff * supply_k) >= (supply_k - out_k), name=f"cop_{t}")
 
         delta_supply = supply_actual[t] - T_air[t - 1]
-        h = m.addVar(lb=0.0, ub=_BIG_M_DELTA_SUPPLY, name=f"h_{t}")
+        h = m.addVar(lb=0.0, ub=big_m_delta_supply, name=f"h_{t}")
         # h == max(0, delta_supply) exactly, via a binary marking the sign of
         # delta_supply - NOT just h >= delta_supply (that lower bound alone lets
         # h float arbitrarily above the true available delta-T whenever that is
@@ -531,14 +556,14 @@ def perform_minlp_optimization(
         # its floor the whole horizon while T_air still visibly rose).
         relu_bin = m.addVar(vtype="B", name=f"relu_{t}")
         m.addCons(h >= delta_supply)
-        m.addCons(h <= delta_supply + _BIG_M_DELTA_SUPPLY * (1 - relu_bin))
-        m.addCons(h <= _BIG_M_DELTA_SUPPLY * relu_bin)
+        m.addCons(h <= delta_supply + big_m_delta_supply * (1 - relu_bin))
+        m.addCons(h <= big_m_delta_supply * relu_bin)
         # heat_on(binary) * h(continuous): exact MILP linearization (big-M), no
         # approximation needed regardless of solver.
-        emit_raw = m.addVar(lb=0.0, ub=_BIG_M_DELTA_SUPPLY, name=f"emit_raw_{t}")
-        m.addCons(emit_raw <= _BIG_M_DELTA_SUPPLY * heat_on[t])
+        emit_raw = m.addVar(lb=0.0, ub=big_m_delta_supply, name=f"emit_raw_{t}")
+        m.addCons(emit_raw <= big_m_delta_supply * heat_on[t])
         m.addCons(emit_raw <= h)
-        m.addCons(emit_raw >= h - _BIG_M_DELTA_SUPPLY * (1 - heat_on[t]))
+        m.addCons(emit_raw >= h - big_m_delta_supply * (1 - heat_on[t]))
 
         m.addCons(Q_emit[t] == Q_emit[t - 1] + emit_alpha * (emit_raw - Q_emit[t - 1]))
         m.addCons(T_wall[t] == T_wall[t - 1] + wall_alpha * (float(wall_target[t]) - T_wall[t - 1]))
@@ -574,7 +599,12 @@ def perform_minlp_optimization(
         # unfitted guess on an unfitted guess was judged not worth it, see
         # memory/project_emhass_nuc_oom_milp_minlp.md).
         water_loop_wh_per_c = heating_curve.get("water_loop_wh_per_c")
-        big_m_charge = _BIG_M_DELTA_SUPPLY * float(water_loop_wh_per_c or 0.0) / dt_h
+        # Bounds delta_supply_actual (change in supply_actual between two
+        # consecutive steps), a different quantity from big_m_delta_supply
+        # above (room-to-supply, not supply-to-supply) - its own tight,
+        # always-valid ceiling is supply_actual's full configured range.
+        big_m_supply_range = min(max_supply - min_supply, _BIG_M_DELTA_SUPPLY)
+        big_m_charge = big_m_supply_range * float(water_loop_wh_per_c or 0.0) / dt_h
         if water_loop_wh_per_c is not None:
             charge_rate = m.addVar(lb=0.0, ub=big_m_charge, name=f"charge_{t}")
             delta_supply_actual = supply_actual[t] - supply_actual[t - 1]

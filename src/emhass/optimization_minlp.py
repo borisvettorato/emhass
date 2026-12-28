@@ -21,7 +21,8 @@ for changes like this one): exactly one ``weather_curve`` room
 (``supply_temp_is_decision_variable`` set on its ``thermal_battery`` block),
 that room's ``cop_sensitivity`` at 0 (the general cop_scale correction would
 need the same ratio re-derived as a nonlinear-in-supply_temp expression,
-untested here), no boiler/EV charger, ``costfun == "profit"``, at most one
+untested here), no boiler, exactly one EV charger if any (see
+``_check_ev_eligibility``), ``costfun == "profit"``, at most one
 battery on a single non-hybrid inverter with none of the real MILP's optional
 battery extras (ramp-rate dynamics, self-discharge, SOC-dependent charge
 derating, availability windows - see ``_check_battery_eligibility``).
@@ -37,7 +38,13 @@ sequencing, freely splittable across the horizon unless
 ``def_minimum_on_time`` says otherwise (see the load-building loop below for
 the exact rule, including the one deliberate narrowing - a ``program_based``
 load always gets a single contiguous block, stricter than the MILP's own
-default for that case). A load's ``nominal_power_of_deferrable_loads`` entry
+default for that case). A freely-splittable load with a nonzero
+``minimum_power_of_deferrable_loads`` entry (e.g. an EV charger's real
+single-phase floor) dispatches at a continuously-chosen power between that
+floor and its nominal ceiling on every on-step, mirroring the real MILP's own
+``min_power_of_deferrable_loads`` bound - a load with no minimum power
+(the common case, e.g. Vaatwasser/washing_machine) still gets the simpler
+binary-at-ceiling treatment. A load's ``nominal_power_of_deferrable_loads`` entry
 may also be a list - the real MILP's own "sequence load" representation (a
 genuine recorded power-over-time profile, e.g. from ``load_programs``) -
 mirrored here exactly as a single contiguous placement of that profile,
@@ -166,6 +173,18 @@ def _check_battery_eligibility(optim_conf: dict, plant_conf: dict) -> str | None
     return None
 
 
+def _check_ev_eligibility(optim_conf: dict) -> str | None:
+    """Scoped EV-charger support: exactly one charger. Its deferrable-load
+    scope (fixed_power_non_splittable/program_based, a plain on-for-N-hours
+    or profile block) is already enforced by the generic per-load scope loop
+    in check_eligibility - this only scopes the EV-specific config surface
+    itself."""
+    num_chargers = int(optim_conf.get("number_of_ev_chargers", 0) or 0)
+    if num_chargers != 1:
+        return f"weather_curve_solver=minlp_scip supports exactly one EV charger; found {num_chargers}"
+    return None
+
+
 def check_eligibility(optim_conf: dict, plant_conf: dict, costfun: str) -> str | None:
     """None if ``minlp_scip`` is usable for this configuration, else why not."""
     try:
@@ -191,9 +210,12 @@ def check_eligibility(optim_conf: dict, plant_conf: dict, costfun: str) -> str |
             "cop_sensitivity != 0 yet (room has cop_sensitivity="
             f"{cop_sensitivity})"
         )
-    for flag in ("set_use_boiler", "set_use_ev_charger"):
-        if optim_conf.get(flag):
-            return f"weather_curve_solver=minlp_scip does not support {flag}=true"
+    if optim_conf.get("set_use_boiler"):
+        return "weather_curve_solver=minlp_scip does not support set_use_boiler=true"
+    if optim_conf.get("set_use_ev_charger"):
+        reason = _check_ev_eligibility(optim_conf)
+        if reason is not None:
+            return reason
     if optim_conf.get("set_use_battery"):
         reason = _check_battery_eligibility(optim_conf, plant_conf)
         if reason is not None:
@@ -656,6 +678,7 @@ def perform_minlp_optimization(
     num_loads = int(optim_conf.get("number_of_deferrable_loads", 0) or 0)
     nominal_powers = optim_conf.get("nominal_power_of_deferrable_loads") or [0.0] * num_loads
     operating_hours = optim_conf.get("operating_hours_of_each_deferrable_load") or [0.0] * num_loads
+    min_powers = optim_conf.get("minimum_power_of_deferrable_loads") or [0.0] * num_loads
     start_steps = optim_conf.get("start_timesteps_of_each_deferrable_load") or [0] * num_loads
     end_steps = optim_conf.get("end_timesteps_of_each_deferrable_load") or [0] * num_loads
     min_on_times = optim_conf.get("def_minimum_on_time") or [0] * num_loads
@@ -702,16 +725,38 @@ def perform_minlp_optimization(
             )
         p_def_var[j] = [m.addVar(lb=0.0, ub=power_ub, name=f"p_def_{j}_{t}") for t in range(n)]
         if not force_contiguous:
-            # Freely splittable: an independent on/off binary per step, total
-            # energy fixed, no sequencing - matches the real MILP's own
-            # param_target_energy constraint exactly for this case.
+            # Freely splittable: an independent on/off binary per step, no
+            # sequencing - matches the real MILP's own param_target_energy
+            # constraint for this case.
             on_bin = [m.addVar(vtype="B", name=f"defon_{j}_{t}") for t in range(n)]
-            m.addCons(quicksum(on_bin[t] for t in range(lo, hi)) == req_steps)
-            for t in range(n):
-                if lo <= t < hi:
-                    m.addCons(p_def_var[j][t] == power_ub * on_bin[t])
-                else:
-                    m.addCons(p_def_var[j][t] == 0.0)
+            min_power = float(min_powers[j] or 0.0) if j < len(min_powers) else 0.0
+            if min_power > 0.0:
+                # Continuously-variable power while on (e.g. an EV charger
+                # between its real min and max rate), mirroring the real
+                # MILP's own min_power_of_deferrable_loads bound
+                # (optimization.py: p_deferrable[k] >= min_power * bin,
+                # <= M * bin) instead of pinning every on-step to power_ub.
+                # Power now varies, so step count alone no longer determines
+                # kWh delivered - the energy target has to be a genuine
+                # energy equality over the window, using the same
+                # target_energy formula the real MILP uses (nominal_power *
+                # operating_hours), not the req_steps-based count below.
+                target_energy = power_ub * float(operating_hours[j] or 0.0)
+                for t in range(n):
+                    if lo <= t < hi:
+                        m.addCons(p_def_var[j][t] >= min_power * on_bin[t])
+                        m.addCons(p_def_var[j][t] <= power_ub * on_bin[t])
+                    else:
+                        m.addCons(p_def_var[j][t] == 0.0)
+                m.addCons(quicksum(p_def_var[j][t] for t in range(lo, hi)) * dt_h == target_energy)
+            else:
+                # Total energy fixed via a step count at the nominal ceiling.
+                m.addCons(quicksum(on_bin[t] for t in range(lo, hi)) == req_steps)
+                for t in range(n):
+                    if lo <= t < hi:
+                        m.addCons(p_def_var[j][t] == power_ub * on_bin[t])
+                    else:
+                        m.addCons(p_def_var[j][t] == 0.0)
             continue
         num_starts = hi - lo - req_steps + 1
         if num_starts < 1:

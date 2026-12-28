@@ -20514,6 +20514,38 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_ev_eligibility(self):
+        """set_use_ev_charger=true used to be a blanket refusal
+        (check_eligibility); now it is allowed for exactly one EV charger
+        (see _check_ev_eligibility) and still refused, with a clear reason,
+        for anything beyond that scope."""
+        from emhass.optimization_minlp import check_eligibility
+
+        optim_conf = copy.deepcopy(self.optim_conf)
+        optim_conf["weather_curve_solver"] = "minlp_scip"
+        optim_conf["def_load_config"] = [
+            {"thermal_battery": {"supply_temp_is_decision_variable": True, "rc_physics_dispatch": {}}}
+        ]
+        optim_conf["set_use_ev_charger"] = True
+        optim_conf["number_of_ev_chargers"] = 1
+        reason = check_eligibility(optim_conf, self.plant_conf, self.costfun)
+        self.assertIsNone(reason)
+
+        optim_conf["number_of_ev_chargers"] = 2
+        reason = check_eligibility(optim_conf, self.plant_conf, self.costfun)
+        self.assertIsNotNone(reason)
+        self.assertIn("exactly one EV charger", reason)
+
+        # set_use_boiler stays an outright refusal, unaffected by this change.
+        optim_conf["set_use_ev_charger"] = False
+        optim_conf["set_use_boiler"] = True
+        reason = check_eligibility(optim_conf, self.plant_conf, self.costfun)
+        self.assertIsNotNone(reason)
+        self.assertIn("set_use_boiler", reason)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_load_splitting_matches_def_minimum_on_time(self):
         """A deferrable load with def_minimum_on_time=0 must be freely
         splittable (matching the real MILP's own param_target_energy
@@ -20701,6 +20733,110 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(on_steps), len(profile))
         start = int(on_steps[0])
         np.testing.assert_allclose(p_profile_load[start : start + len(profile)], profile, atol=1.0)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_ev_charger_variable_power(self):
+        """A freely-splittable deferrable load with a nonzero
+        minimum_power_of_deferrable_loads (an EV charger's real single-phase
+        floor, e.g. via set_use_ev_charger - see _check_ev_eligibility) must
+        dispatch at a continuously-chosen power between that floor and its
+        nominal ceiling on every on-step, not just 0 or the ceiling (the
+        pre-existing behavior for every other freely-splittable load, which
+        has minimum_power == 0). Total delivered energy must match
+        power_ub * operating_hours exactly, and - since nothing else competes
+        for the cheap window here - it should land there."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)  # mild - keeps the room's own heat_on out of this test
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        min_power, power_ub, operating_hours = 1380.0, 11000.0, 1.25
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = True
+        self.optim_conf["number_of_ev_chargers"] = 1
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 2
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0, power_ub]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0, min_power]
+        self.optim_conf["is_electric_load"] = [True, True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None, None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0, operating_hours]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False, True]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False, False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0, 0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0, 0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["set_deferrable_max_startups"] = [0, 0]
+        self.optim_conf["def_minimum_on_time"] = [0, 0]
+        self.optim_conf["def_minimum_off_time"] = [0, 0]
+        self.optim_conf["load_type"] = ["", "fixed_power_non_splittable"]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}, {}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.30
+        # Strictly increasing prices across a 5-step window: with
+        # operating_hours chosen so the required energy needs 2 full steps
+        # plus a partial 3rd (2 * power_ub * dt_h < target_energy <
+        # 3 * power_ub * dt_h), the cheapest-first economics deterministically
+        # pick steps 20 and 21 at the ceiling and step 22 at a genuinely
+        # intermediate power - not a flat window where any split would be
+        # equally optimal (and so not reliably exercise the new bound).
+        unit_load_cost[20:25] = [0.01, 0.011, 0.012, 0.013, 0.014]
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        p_ev = res["P_deferrable1"].to_numpy(dtype=float)
+        on_mask = p_ev > 1.0
+        self.assertTrue(np.any(on_mask))
+        self.assertTrue(np.all(p_ev[on_mask] >= min_power - 1e-6))
+        self.assertTrue(np.all(p_ev[on_mask] <= power_ub + 1e-6))
+        # The actual behavior change under test: on-step power is free to sit
+        # strictly between the floor and the ceiling, not pinned to one or
+        # the other (the pre-existing branch could only ever produce 0 or
+        # power_ub).
+        self.assertTrue(np.any((p_ev[on_mask] > min_power + 1.0) & (p_ev[on_mask] < power_ub - 1.0)))
+        dt_h = float(opt.time_step)
+        target_energy = power_ub * operating_hours
+        self.assertAlmostEqual(float(np.sum(p_ev) * dt_h), target_energy, delta=1.0)
+        # Nothing else competes for this window, so the EV should charge in
+        # the two cheapest steps (full) plus the third-cheapest (partial),
+        # and nowhere outside it.
+        self.assertTrue(bool(on_mask[20]) and bool(on_mask[21]) and bool(on_mask[22]))
+        np.testing.assert_allclose(p_ev[[20, 21]], power_ub, atol=1.0)
+        outside_window = np.ones(n, dtype=bool)
+        outside_window[20:23] = False
+        self.assertFalse(np.any(on_mask & outside_window))
 
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"

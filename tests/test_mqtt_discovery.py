@@ -31,6 +31,7 @@ from emhass.mqtt_discovery import (
     parse_deadline_command_topic,
     parse_program_command_topic,
     program_select_entity_id,
+    publish_discovery_configs,
     publish_program_discovery_configs,
 )
 from emhass.persistence import update_manual_load_deadline_hour
@@ -117,6 +118,30 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             comfort_profile_entity_id("Woonkamer", "Saturday"), f"select.emhass_{payload['object_id']}"
         )
+
+    async def test_publish_discovery_configs_clears_before_republishing(self):
+        """Home Assistant was observed keeping an entity's old `options` list
+        across a plain config-payload update - only an empty-retained clear
+        immediately before the fresh payload made it pick up new options."""
+        (self.tmp_dir / "room_thermal_schedule.json").write_text(
+            json.dumps(
+                {
+                    "weekSchedule": {
+                        "Monday": {"Woonkamer": [{"slot": i, "temp_min": 18.0, "temp_max": 22.0} for i in range(48)]}
+                    },
+                    "presets": {"Comfort": [{"temp_min": 18.0, "temp_max": 22.0}] * 48},
+                }
+            ),
+            encoding="utf-8",
+        )
+        client = _FakeClient()
+        topics_list = await publish_discovery_configs(client, self.emhass_conf, self.logger, "homeassistant")
+        self.assertEqual(len(topics_list), 7)  # one Woonkamer config topic per day of week
+        monday_config_topic = _topics("homeassistant", "Woonkamer", "Monday")["config"]
+        monday_publishes = [p for t, p in client.published if t == monday_config_topic]
+        self.assertEqual(len(monday_publishes), 2)
+        self.assertEqual(monday_publishes[0], "")  # the clear
+        self.assertIn("Comfort", json.loads(monday_publishes[1])["options"])
 
     def test_parse_command_topic_round_trips(self):
         topics = _topics("homeassistant", "Woonkamer", "Saturday")

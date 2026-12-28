@@ -160,7 +160,18 @@ def _comfort_profile_options(presets: dict) -> list[str]:
 async def publish_discovery_configs(client, emhass_conf: dict, logger: logging.Logger, discovery_prefix: str) -> list[dict[str, str]]:
     """Publish a retained discovery config for every (room, day) pair found
     in the persisted schedule. Returns the list of topic dicts published,
-    so the caller can subscribe to exactly those command topics."""
+    so the caller can subscribe to exactly those command topics.
+
+    Each config topic is cleared (an empty retained payload - standard MQTT
+    Discovery removal) immediately before the fresh payload is published.
+    Home Assistant was observed keeping an entity's *old* `options` list
+    (from back when this module hardcoded werkdag/thuiswerkdag_weekend)
+    across a plain config-payload update to new options, across multiple
+    reconnect cycles - only a remove-then-recreate made it pick up a
+    changed options list. Harmless on every other cycle: an immediately
+    recreated entity with unchanged options is a no-op from Home
+    Assistant's perspective.
+    """
     rooms = await _rooms_in_schedule(emhass_conf, logger)
     blob = await load_json_blob(emhass_conf, "room_thermal_schedule.json", logger, default={})
     options = _comfort_profile_options(_presets_from_blob(blob))
@@ -169,6 +180,7 @@ async def publish_discovery_configs(client, emhass_conf: dict, logger: logging.L
         for day_en in _SCHEDULE_DAYS_EN:
             topics = _topics(discovery_prefix, room_name, day_en)
             payload = build_discovery_payload(room_name, day_en, topics, options)
+            await client.publish(topics["config"], payload="", retain=True)
             await client.publish(topics["config"], payload=_to_json(payload), retain=True)
             published.append({**topics, "room": room_name, "day": day_en})
     logger.info("mqtt_discovery: published %d discovery configs", len(published))

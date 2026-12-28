@@ -3068,6 +3068,141 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             "Should publish heating demand for a thermal_source (topology) load",
         )
 
+    async def test_append_ev_deferrable_loads(self):
+        """set_use_ev_charger must auto-append the EV as a deferrable load
+        (utils._append_ev_deferrable_loads) - this path has no prior
+        coverage at all. _append_ev_deferrable_loads runs inside
+        build_params (utils.py:9020), not inside set_input_data_dict, so
+        the EV flags must be set on the config passed into build_params
+        (as a live config save would), not mutated onto an
+        already-built params dict afterwards."""
+        # Keep config_defaults.json's own 2 deferrable loads (as a live
+        # config already has, e.g. Wasmachine/Vaatwasser) rather than
+        # zeroing them out - number_of_deferrable_loads=0 hits an unrelated
+        # bounds-clamping edge case (PARAM_BOUNDS has a minimum of 1) that
+        # a real config never exercises, since a real config always starts
+        # from existing loads.
+        config = await utils.build_config(emhass_conf, logger, emhass_conf["defaults_path"])
+        config["set_use_pv"] = True
+        config["set_use_ev_charger"] = True
+        config["number_of_ev_chargers"] = 1
+        config["ev_charger_names"] = ["ID3"]
+        config["ev_charge_power_min_1_phase"] = [1380.0]
+        config["ev_charge_power_max_3_phase"] = [11000.0]
+        _, secrets = await utils.build_secrets(emhass_conf, logger, no_response=True)
+        params = await utils.build_params(emhass_conf, secrets, config, logger)
+        runtimeparams = {
+            "pv_power_forecast": [i + 1 for i in range(48)],
+            "load_power_forecast": [i + 1 for i in range(48)],
+            "load_cost_forecast": [i + 1 for i in range(48)],
+            "prod_price_forecast": [i + 1 for i in range(48)],
+        }
+        # Merge (not replace) passed_data: build_params already set
+        # ev_load_indices there, which a plain assignment would wipe out.
+        params.setdefault("passed_data", {}).update(runtimeparams)
+        params_json = orjson.dumps(params).decode("utf-8")
+        runtimeparams_json = orjson.dumps(runtimeparams).decode("utf-8")
+        input_data_dict = await set_input_data_dict(
+            emhass_conf,
+            "profit",
+            params_json,
+            runtimeparams_json,
+            "dayahead-optim",
+            logger,
+            get_data_from_file=True,
+        )
+        # The EV took deferrable-load index 2, after the 2 existing loads.
+        self.assertEqual(input_data_dict["optim_conf"]["number_of_deferrable_loads"], 3)
+        self.assertEqual(
+            input_data_dict["optim_conf"]["nominal_power_of_deferrable_loads"][2], 11000.0
+        )
+        self.assertEqual(
+            input_data_dict["optim_conf"]["minimum_power_of_deferrable_loads"][2], 1380.0
+        )
+        passed_data = input_data_dict["params"]
+        if not isinstance(passed_data, dict):
+            passed_data = orjson.loads(passed_data)
+        self.assertEqual(passed_data["passed_data"].get("ev_load_indices"), {"ID3": 2})
+
+    async def test_publish_ev_targets(self):
+        """publish_data must translate the EV's dispatched power into the
+        Zappi's real mode/phase selects (command_line._publish_ev_targets /
+        _translate_ev_power_to_mode) without error - mirrors
+        test_publish_thermal_loads above, with passed_data hand-set the same
+        way (publish-data does not run _append_ev_deferrable_loads itself,
+        confirmed by test_append_ev_deferrable_loads needing a solve action
+        instead). Uses the same phase-value override keys ("1"/"3") as the
+        real myenergi integration, not the "1_phase"/"3_phase" defaults."""
+        params = await TestCommandLineAsyncUtils.get_test_params()
+        params["optim_conf"]["number_of_deferrable_loads"] = 1
+        params["optim_conf"]["ev_phase_select_value_1_phase"] = ["1"]
+        params["optim_conf"]["ev_phase_select_value_3_phase"] = ["3"]
+        runtimeparams = {
+            "custom_ev_charge_mode_target_id": [
+                {
+                    "entity_id": "sensor.ev_charge_mode_target_id3",
+                    "device_class": "",
+                    "unit_of_measurement": "",
+                    "friendly_name": "ID3 Charge Mode Target",
+                }
+            ],
+            "custom_ev_phase_target_id": [
+                {
+                    "entity_id": "sensor.ev_phase_target_id3",
+                    "device_class": "",
+                    "unit_of_measurement": "",
+                    "friendly_name": "ID3 Phase Target",
+                }
+            ],
+        }
+        params["passed_data"] = runtimeparams
+        params_json = orjson.dumps(params).decode("utf-8")
+        input_data_dict = await set_input_data_dict(
+            emhass_conf,
+            "profit",
+            params_json,
+            None,
+            "publish-data",
+            logger,
+            get_data_from_file=True,
+        )
+        input_data_dict["params"]["passed_data"]["ev_load_indices"] = {"ID3": 0}
+        idx = pd.date_range(end=pd.Timestamp.now(tz="Europe/Paris"), periods=4, freq="30min")
+        mock_df = pd.DataFrame(
+            {
+                "P_deferrable0": [0.0, 2000.0, 7000.0, 11000.0],
+                "P_PV": [0.0] * 4,
+                "P_Load": [0.0] * 4,
+                "P_grid": [0.0] * 4,
+                "optim_status": ["Optimal"] * 4,
+                "unit_load_cost": [0.1] * 4,
+                "unit_prod_price": [0.05] * 4,
+            },
+            index=idx,
+        )
+        input_data_dict["rh"].post_data = AsyncMock(return_value=True)
+        with patch("emhass.command_line._get_closest_index", return_value=0):
+            result = await publish_data(input_data_dict, logger, opt_res_latest=mock_df)
+        # Column names mirror the raw ev_load_indices key ("ID3"); the HA
+        # entity_id is the separately-slugified "sensor...._id3" set above.
+        # publish_data's return value is only the single current-index row
+        # ([idx_closest]) - _publish_ev_targets mutates the full mock_df
+        # in place, so check the other rows there instead.
+        self.assertIn("ev_charge_mode_target_ID3", result.columns)
+        self.assertIn("ev_phase_target_ID3", result.columns)
+        self.assertEqual(result["ev_charge_mode_target_ID3"].iloc[0], "Stopped")
+        self.assertEqual(mock_df["ev_charge_mode_target_ID3"].iloc[3], "Fast")
+        self.assertEqual(mock_df["ev_phase_target_ID3"].iloc[3], "3")
+        call_args_list = input_data_dict["rh"].post_data.call_args_list
+        self.assertTrue(
+            any("sensor.ev_charge_mode_target_id3" in str(args) for args in call_args_list),
+            "Should publish the EV's charge mode target",
+        )
+        self.assertTrue(
+            any("sensor.ev_phase_target_id3" in str(args) for args in call_args_list),
+            "Should publish the EV's phase target",
+        )
+
     def test_label_day_profile_matches_saved_presets_and_falls_back_to_custom(self):
         """_label_day_profile must recognize the user's own saved presets
         (room_thermal_schedule.json's "presets" blob) by both min AND max,

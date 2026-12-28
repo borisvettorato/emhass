@@ -95,7 +95,6 @@ from emhass.utils import (
     db_endpoint_changes,
     db_flag,
     dry_run_request_problem,
-    get_injection_dict,
     get_injection_dict_forecast_calibration,
     get_injection_dict_forecast_model_fit,
     get_injection_dict_forecast_model_tune,
@@ -2123,129 +2122,6 @@ async def _load_params(emhass_conf, logger):
     return orjson.dumps(params).decode(), costfun
 
 
-def _attach_ui_metadata(
-    opt_res: pd.DataFrame, input_data_dict: dict, action_name: str = ""
-) -> None:
-    """Attach optional runtime metadata onto ``opt_res.attrs`` for ``get_injection_dict``."""
-    optim_conf = input_data_dict.get("optim_conf") or {}
-    retrieve_hass_conf = input_data_dict.get("retrieve_hass_conf") or {}
-    fcst = input_data_dict.get("fcst")
-    data_path = emhass_conf.get("data_path")
-    persisted_snap = last_run.read(data_path) if data_path is not None else None
-    cur_stages = input_data_dict.get("stage_times")
-    if isinstance(cur_stages, dict) and cur_stages:
-        cur_stages_dict = dict(cur_stages)
-        if (
-            isinstance(persisted_snap, dict)
-            and persisted_snap.get("action") == action_name
-            and persisted_snap.get("stage_times") == cur_stages_dict
-        ):
-            last_run_snap = persisted_snap
-        else:
-            top_level_stages = [
-                float(v)
-                for k, v in cur_stages_dict.items()
-                if "." not in str(k) and isinstance(v, int | float)
-            ]
-            last_run_snap = {
-                "status": "ok",
-                "action": action_name,
-                "stage_times": cur_stages_dict,
-                "duration_total_seconds": sum(top_level_stages),
-                "emhass_version": last_run.emhass_version(),
-                "schema_version": EMHASS_SCHEMA_VERSION,
-            }
-    else:
-        last_run_snap = persisted_snap
-
-    load_history_meta = None
-    df_hist = input_data_dict.get("df_input_data")
-    if isinstance(df_hist, pd.DataFrame) and not df_hist.empty:
-        var_load = retrieve_hass_conf.get(
-            "sensor_power_load_no_var_loads", "sensor.power_load_no_var_loads"
-        )
-        for col in (f"{var_load}_positive", var_load):
-            if col in df_hist.columns:
-                hist_s = pd.to_numeric(df_hist[col], errors="coerce").dropna()
-                if not hist_s.empty:
-                    load_history_meta = {
-                        "timestamps": [str(ts) for ts in hist_s.index],
-                        "values": [float(v) for v in hist_s.to_numpy()],
-                    }
-                break
-
-    raw_q = getattr(fcst, "last_pv_quantiles", None) if fcst is not None else None
-    pv_quantiles_meta = None
-    if isinstance(raw_q, dict):
-        pv_quantiles_meta = {
-            "bias": raw_q.get("bias"),
-            "source": raw_q.get("source"),
-        }
-        for q_key in ("p50", "p10", "p90"):
-            q_val = raw_q.get(q_key)
-            if isinstance(q_val, pd.Series) and "timestamps" not in pv_quantiles_meta:
-                pv_quantiles_meta["timestamps"] = [str(ts) for ts in q_val.index]
-            if isinstance(q_val, list | tuple | pd.Series) or (
-                hasattr(q_val, "tolist") and not isinstance(q_val, str | bytes)
-            ):
-                arr = pd.to_numeric(pd.Series(q_val), errors="coerce")
-                pv_quantiles_meta[q_key] = [
-                    float(v) if pd.notna(v) else None for v in arr.to_numpy()
-                ]
-            else:
-                pv_quantiles_meta[q_key] = None
-
-    raw_step = retrieve_hass_conf.get("optimization_time_step")
-    step_hours = None
-    if hasattr(raw_step, "total_seconds"):
-        step_hours = float(raw_step.total_seconds() / 3600.0)
-    elif isinstance(raw_step, int | float) and raw_step > 0:
-        step_hours = float(raw_step) / 60.0
-
-    # Friendly per-load names for the "P_deferrableN" chart/heatmap traces -
-    # a thermal room's own name (def_load_config[k].thermal_battery.name)
-    # wins over load_names[k], matching how each is otherwise surfaced to
-    # the user; None where neither is set, so get_injection_dict leaves that
-    # trace's raw column name alone.
-    def_load_config = optim_conf.get("def_load_config") or []
-    load_names_cfg = optim_conf.get("load_names") or []
-    load_display_names = []
-    for k in range(optim_conf.get("number_of_deferrable_loads", 0) or 0):
-        name = None
-        if k < len(def_load_config) and isinstance(def_load_config[k], dict):
-            thermal_battery = def_load_config[k].get("thermal_battery")
-            if isinstance(thermal_battery, dict) and thermal_battery.get("name"):
-                name = str(thermal_battery["name"])
-        if name is None and k < len(load_names_cfg) and load_names_cfg[k]:
-            name = str(load_names_cfg[k])
-        load_display_names.append(name)
-
-    opt_res.attrs["emhass_ui_meta"] = {
-        "emhass_version": last_run.emhass_version(),
-        "last_run": last_run_snap,
-        "optimization_time_step_hours": step_hours,
-        "optim_conf": {
-            key: optim_conf.get(key)
-            for key in (
-                "set_use_pv",
-                "set_use_battery",
-                "set_nodischarge_to_grid",
-                "is_electric_load",
-                "number_of_deferrable_loads",
-                "load_forecast_method",
-                "weather_forecast_method",
-                "weather_forecast_pv_quantile_bias",
-                "optimization_backend",
-                "costfun",
-            )
-            if key in optim_conf
-        },
-        "pv_quantiles": pv_quantiles_meta,
-        "load_history_series": load_history_meta,
-        "load_display_names": load_display_names,
-    }
-
-
 async def _handle_action_dispatch(
     action_name, input_data_dict, emhass_conf, params, runtimeparams, logger
 ):
@@ -2356,10 +2232,10 @@ async def _handle_action_dispatch(
         # runtime forecast (#1135); there is no plan to render.
         if isinstance(opt_res, bool) and not opt_res:
             return await grab_log(action_str), 400
-        if isinstance(opt_res, pd.DataFrame):
-            _attach_ui_metadata(opt_res, input_data_dict, action_name=action_name)
-        injection_dict = get_injection_dict(opt_res)
-        await _save_injection_dict(injection_dict, emhass_conf["data_path"])
+        # The dashboard/results-page data (_attach_ui_metadata + get_injection_dict +
+        # _save_injection_dict) is now built and saved from INSIDE the optim wrapper
+        # itself (command_line._record_ui_snapshot), before its own slower publish
+        # step - see that function's docstring for why. Nothing left to do here.
         return f"EMHASS >> Action {action_name} executed... \n", 200
 
     # Delegate Machine Learning actions to helper

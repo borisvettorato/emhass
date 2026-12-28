@@ -139,6 +139,155 @@ def _record_optim_snapshot(
     return None
 
 
+async def _record_ui_snapshot(
+    opt_res: pd.DataFrame, input_data_dict: dict, action_name: str, logger: logging.Logger
+) -> None:
+    """Build and save this run's dashboard/results-page data (web_server's
+    get_injection_dict/_save_injection_dict), the same way web_server's own
+    action-dispatch route already did - but called here, BEFORE the slower,
+    network-dependent entity-save publish step below, for the same reason as
+    _record_optim_snapshot above: a caller whose own HTTP timeout is tighter
+    than solve-time + publish-time can drop the connection partway through
+    that step, and an ASGI server cancels the in-flight request coroutine on
+    client disconnect - silently skipping this wrapper's own return, and so
+    web_server's dispatch route, and so its dashboard-saving call, with no
+    exception raised. Calling it here first means the dashboard always
+    reflects this run, whatever happens to the publish afterward.
+
+    Best-effort: any failure is logged but never raised, so a dashboard
+    rendering bug can never break the optimization's own return path.
+    """
+    try:
+        _attach_ui_metadata(opt_res, input_data_dict, action_name=action_name)
+        injection_dict = utils.get_injection_dict(opt_res)
+        await state_files.write_injection(input_data_dict["emhass_conf"], injection_dict)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to save dashboard data for %s", action_name, exc_info=exc)
+
+
+def _attach_ui_metadata(
+    opt_res: pd.DataFrame, input_data_dict: dict, action_name: str = ""
+) -> None:
+    """Attach optional runtime metadata onto ``opt_res.attrs`` for ``get_injection_dict``."""
+    optim_conf = input_data_dict.get("optim_conf") or {}
+    retrieve_hass_conf = input_data_dict.get("retrieve_hass_conf") or {}
+    fcst = input_data_dict.get("fcst")
+    data_path = (input_data_dict.get("emhass_conf") or {}).get("data_path")
+    persisted_snap = last_run.read(data_path) if data_path is not None else None
+    cur_stages = input_data_dict.get("stage_times")
+    if isinstance(cur_stages, dict) and cur_stages:
+        cur_stages_dict = dict(cur_stages)
+        if (
+            isinstance(persisted_snap, dict)
+            and persisted_snap.get("action") == action_name
+            and persisted_snap.get("stage_times") == cur_stages_dict
+        ):
+            last_run_snap = persisted_snap
+        else:
+            top_level_stages = [
+                float(v)
+                for k, v in cur_stages_dict.items()
+                if "." not in str(k) and isinstance(v, int | float)
+            ]
+            last_run_snap = {
+                "status": "ok",
+                "action": action_name,
+                "stage_times": cur_stages_dict,
+                "duration_total_seconds": sum(top_level_stages),
+                "emhass_version": last_run.emhass_version(),
+                "schema_version": EMHASS_SCHEMA_VERSION,
+            }
+    else:
+        last_run_snap = persisted_snap
+
+    load_history_meta = None
+    df_hist = input_data_dict.get("df_input_data")
+    if isinstance(df_hist, pd.DataFrame) and not df_hist.empty:
+        var_load = retrieve_hass_conf.get(
+            "sensor_power_load_no_var_loads", "sensor.power_load_no_var_loads"
+        )
+        for col in (f"{var_load}_positive", var_load):
+            if col in df_hist.columns:
+                hist_s = pd.to_numeric(df_hist[col], errors="coerce").dropna()
+                if not hist_s.empty:
+                    load_history_meta = {
+                        "timestamps": [str(ts) for ts in hist_s.index],
+                        "values": [float(v) for v in hist_s.to_numpy()],
+                    }
+                break
+
+    raw_q = getattr(fcst, "last_pv_quantiles", None) if fcst is not None else None
+    pv_quantiles_meta = None
+    if isinstance(raw_q, dict):
+        pv_quantiles_meta = {
+            "bias": raw_q.get("bias"),
+            "source": raw_q.get("source"),
+        }
+        for q_key in ("p50", "p10", "p90"):
+            q_val = raw_q.get(q_key)
+            if isinstance(q_val, pd.Series) and "timestamps" not in pv_quantiles_meta:
+                pv_quantiles_meta["timestamps"] = [str(ts) for ts in q_val.index]
+            if isinstance(q_val, list | tuple | pd.Series) or (
+                hasattr(q_val, "tolist") and not isinstance(q_val, str | bytes)
+            ):
+                arr = pd.to_numeric(pd.Series(q_val), errors="coerce")
+                pv_quantiles_meta[q_key] = [
+                    float(v) if pd.notna(v) else None for v in arr.to_numpy()
+                ]
+            else:
+                pv_quantiles_meta[q_key] = None
+
+    raw_step = retrieve_hass_conf.get("optimization_time_step")
+    step_hours = None
+    if hasattr(raw_step, "total_seconds"):
+        step_hours = float(raw_step.total_seconds() / 3600.0)
+    elif isinstance(raw_step, int | float) and raw_step > 0:
+        step_hours = float(raw_step) / 60.0
+
+    # Friendly per-load names for the "P_deferrableN" chart/heatmap traces -
+    # a thermal room's own name (def_load_config[k].thermal_battery.name)
+    # wins over load_names[k], matching how each is otherwise surfaced to
+    # the user; None where neither is set, so get_injection_dict leaves that
+    # trace's raw column name alone.
+    def_load_config = optim_conf.get("def_load_config") or []
+    load_names_cfg = optim_conf.get("load_names") or []
+    load_display_names = []
+    for k in range(optim_conf.get("number_of_deferrable_loads", 0) or 0):
+        name = None
+        if k < len(def_load_config) and isinstance(def_load_config[k], dict):
+            thermal_battery = def_load_config[k].get("thermal_battery")
+            if isinstance(thermal_battery, dict) and thermal_battery.get("name"):
+                name = str(thermal_battery["name"])
+        if name is None and k < len(load_names_cfg) and load_names_cfg[k]:
+            name = str(load_names_cfg[k])
+        load_display_names.append(name)
+
+    opt_res.attrs["emhass_ui_meta"] = {
+        "emhass_version": last_run.emhass_version(),
+        "last_run": last_run_snap,
+        "optimization_time_step_hours": step_hours,
+        "optim_conf": {
+            key: optim_conf.get(key)
+            for key in (
+                "set_use_pv",
+                "set_use_battery",
+                "set_nodischarge_to_grid",
+                "is_electric_load",
+                "number_of_deferrable_loads",
+                "load_forecast_method",
+                "weather_forecast_method",
+                "weather_forecast_pv_quantile_bias",
+                "optimization_backend",
+                "costfun",
+            )
+            if key in optim_conf
+        },
+        "pv_quantiles": pv_quantiles_meta,
+        "load_history_series": load_history_meta,
+        "load_display_names": load_display_names,
+    }
+
+
 def _check_first_step_not_expired(effective_time: str | None) -> None:
     """Refuse a shortened plan whose effective instant has passed (no-op when not shortened)."""
     # Same parser as validate_first_step_effective_time, so no accepted value fails here.
@@ -3374,6 +3523,7 @@ async def perfect_forecast_optim(
     # lost to that, whatever happens to the publish afterward.
     _log_optimization_summary(input_data_dict, logger)
     _record_optim_snapshot(input_data_dict, last_run.ACTION_PERFECT_OPTIM, opt_res, _t0, logger)
+    await _record_ui_snapshot(opt_res, input_data_dict, last_run.ACTION_PERFECT_OPTIM, logger)
 
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
@@ -6700,6 +6850,9 @@ async def dayahead_forecast_optim(
     _record_optim_snapshot(
         input_data_dict, last_run.ACTION_DAYAHEAD_OPTIM, opt_res_dayahead, _t0, logger
     )
+    await _record_ui_snapshot(
+        opt_res_dayahead, input_data_dict, last_run.ACTION_DAYAHEAD_OPTIM, logger
+    )
 
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
@@ -7204,6 +7357,9 @@ async def naive_mpc_optim(
     _log_optimization_summary(input_data_dict, logger)
     _record_optim_snapshot(
         input_data_dict, last_run.ACTION_NAIVE_MPC_OPTIM, opt_res_naive_mpc, _t0, logger
+    )
+    await _record_ui_snapshot(
+        opt_res_naive_mpc, input_data_dict, last_run.ACTION_NAIVE_MPC_OPTIM, logger
     )
 
     if not isinstance(input_data_dict["params"], dict):

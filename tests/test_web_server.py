@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import orjson
 import pandas as pd
 
-from emhass import web_server
+from emhass import command_line, web_server
 
 from .snapshot_state_support import isolated_snapshot_state
 
@@ -258,15 +258,11 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     @patch("emhass.web_server.set_input_data_dict")
     @patch("emhass.web_server.perfect_forecast_optim")
     @patch("emhass.web_server._save_injection_dict")
-    @patch("emhass.web_server.get_injection_dict")
     @patch("emhass.web_server._load_params_and_runtime")
-    async def test_action_perfect_optim(
-        self, mock_load, mock_get_inject, mock_save, mock_optim, mock_set_input
-    ):
+    async def test_action_perfect_optim(self, mock_load, mock_save, mock_optim, mock_set_input):
         mock_load.return_value = ({"optim_conf": {}}, "profit", "{}")
         mock_set_input.return_value = {"retrieve_hass_conf": {"continual_publish": False}}
         mock_optim.return_value = pd.DataFrame()
-        mock_get_inject.return_value = {}
         response = await self.client.post("/action/perfect-optim", json={})
         self.assertEqual(response.status_code, 200)
         mock_optim.assert_called_once()
@@ -587,12 +583,10 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     @patch("emhass.web_server.aiofiles.open")
     @patch("emhass.web_server.set_input_data_dict", new_callable=AsyncMock)
     @patch("emhass.web_server.dayahead_forecast_optim", new_callable=AsyncMock)
-    @patch("emhass.web_server.get_injection_dict")
     @patch("emhass.web_server.app.logger")
     async def test_action_malformed_json(
         self,
         mock_logger,
-        mock_get_inject,
         mock_optim,
         mock_set_input,
         mock_file,
@@ -627,12 +621,6 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
             "retrieve_hass_conf": {"continual_publish": False},
         }
         mock_optim.return_value = MagicMock()
-        mock_get_inject.return_value = {
-            "optim_status": "Optimal",
-            "table1": "<div>Table</div>",
-            "div1": "<div>Plot1</div>",
-            "div2": "<div>Plot2</div>",
-        }
         # Execute Test
         response = await self.client.post(
             "/action/dayahead-optim",
@@ -657,12 +645,10 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
     @patch("emhass.web_server.aiofiles.open")
     @patch("emhass.web_server.set_input_data_dict", new_callable=AsyncMock)
     @patch("emhass.web_server.dayahead_forecast_optim", new_callable=AsyncMock)
-    @patch("emhass.web_server.get_injection_dict")
     @patch("emhass.web_server.app.logger")
     async def test_action_valid_json(
         self,
         mock_logger,
-        mock_get_inject,
         mock_optim,
         mock_set_input,
         mock_file,
@@ -688,7 +674,6 @@ class TestWebServer(unittest.IsolatedAsyncioTestCase):
             "retrieve_hass_conf": {"continual_publish": False},
         }
         mock_optim.return_value = MagicMock()
-        mock_get_inject.return_value = {"optim_status": "Optimal"}
         # Execute Test with valid JSON
         valid_json_str = '{"perform_backtest": false}'
         response = await self.client.post(
@@ -1348,7 +1333,7 @@ class TestThermalCalibrationAndUiMetadata(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp_err.status_code, 400)
         self.assertIn("bad sense", await resp_err.get_data(as_text=True))
 
-    @patch("emhass.web_server.last_run.read")
+    @patch("emhass.command_line.last_run.read")
     def test_attach_ui_metadata_populates_load_history_quantiles_and_stages(self, mock_read):
         idx = pd.date_range("2026-11-19 00:00", periods=4, freq="30min", tz="UTC")
         opt_res = pd.DataFrame({"P_PV": [0.0, 100.0, 200.0, 0.0]}, index=idx)
@@ -1373,7 +1358,7 @@ class TestThermalCalibrationAndUiMetadata(unittest.IsolatedAsyncioTestCase):
             "stage_times": {"pv_forecast": 9.9},
             "duration_total_seconds": 9.9,
         }
-        web_server._attach_ui_metadata(
+        command_line._attach_ui_metadata(
             opt_res,
             {
                 "optim_conf": {
@@ -1385,6 +1370,7 @@ class TestThermalCalibrationAndUiMetadata(unittest.IsolatedAsyncioTestCase):
                 "df_input_data": df_hist,
                 "fcst": _Fcst(),
                 "stage_times": {"pv_forecast": 0.1, "optim_solve.build": 0.05, "optim_solve": 0.2},
+                "emhass_conf": {"data_path": "/data"},
             },
             action_name="dayahead-optim",
         )
@@ -1403,12 +1389,13 @@ class TestThermalCalibrationAndUiMetadata(unittest.IsolatedAsyncioTestCase):
             "stage_times": {"pv_forecast": 0.1},
             "duration_total_seconds": 0.12,
         }
-        web_server._attach_ui_metadata(
+        command_line._attach_ui_metadata(
             opt_res,
             {
                 "optim_conf": {},
                 "retrieve_hass_conf": {"optimization_time_step": 30},
                 "stage_times": {"pv_forecast": 0.1},
+                "emhass_conf": {"data_path": "/data"},
             },
             action_name="dayahead-optim",
         )

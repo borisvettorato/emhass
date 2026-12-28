@@ -7,9 +7,10 @@ import tempfile
 import unittest
 
 from emhass import utils
-from emhass.command_line import _KNOWN_COMFORT_PROFILES
+from emhass.command_line import _COMFORT_PROFILE_LABEL_CUSTOM
 from emhass.mqtt_discovery import (
     _apply_selection,
+    _comfort_profile_options,
     _current_state_label,
     _deadline_str_to_mqtt_state,
     _deadline_topics,
@@ -98,23 +99,21 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
 
     def test_discovery_payload_has_required_ha_fields(self):
         topics = _topics("homeassistant", "Woonkamer", "Monday")
-        payload = build_discovery_payload("Woonkamer", "Monday", topics)
+        payload = build_discovery_payload("Woonkamer", "Monday", topics, ["Comfort", "Economy"])
         self.assertEqual(payload["command_topic"], topics["command"])
         self.assertEqual(payload["state_topic"], topics["state"])
-        self.assertEqual(set(payload["options"]), set(_KNOWN_COMFORT_PROFILES.keys()))
-        # "aangepast" is a reported state, never a selectable option.
-        self.assertNotIn("aangepast", payload["options"])
+        self.assertEqual(payload["options"], ["Comfort", "Economy"])
         self.assertIn("unique_id", payload)
         self.assertEqual(payload["device"]["identifiers"], ["emhass"])
 
     def test_discovery_payload_sets_explicit_object_id(self):
         topics = _topics("homeassistant", "Woonkamer", "Monday")
-        payload = build_discovery_payload("Woonkamer", "Monday", topics)
+        payload = build_discovery_payload("Woonkamer", "Monday", topics, [])
         self.assertEqual(payload["object_id"], "woonkamer_monday_comfortprofiel")
 
     def test_comfort_profile_entity_id_matches_discovery_object_id(self):
         topics = _topics("homeassistant", "Woonkamer", "Saturday")
-        payload = build_discovery_payload("Woonkamer", "Saturday", topics)
+        payload = build_discovery_payload("Woonkamer", "Saturday", topics, [])
         self.assertEqual(
             comfort_profile_entity_id("Woonkamer", "Saturday"), f"select.emhass_{payload['object_id']}"
         )
@@ -131,56 +130,107 @@ class TestMqttDiscovery(unittest.IsolatedAsyncioTestCase):
         # the config topic (not /set) must not parse as a command
         self.assertIsNone(parse_command_topic(topics["config"], "homeassistant"))
 
+    def test_comfort_profile_options_always_includes_custom_label(self):
+        self.assertEqual(
+            _comfort_profile_options({"Comfort": [], "Economy": []}),
+            ["Comfort", "Economy", _COMFORT_PROFILE_LABEL_CUSTOM],
+        )
+        self.assertEqual(_comfort_profile_options({}), [_COMFORT_PROFILE_LABEL_CUSTOM])
+
     # ---- derived state label (reuses command_line._label_day_profile) ----
 
-    def test_current_state_label_matches_known_profile(self):
-        werkdag = _KNOWN_COMFORT_PROFILES["werkdag"]
+    def test_current_state_label_matches_saved_preset(self):
+        comfort = [{"temp_min": 18.0, "temp_max": 22.0}] * 48
+        presets = {"Comfort": comfort}
         week_schedule = {
             "Monday": {
                 "Woonkamer": [
-                    {"slot": i, "temp_min": v, "temp_max": 24.0} for i, v in enumerate(werkdag)
+                    {"slot": i, "temp_min": s["temp_min"], "temp_max": s["temp_max"]}
+                    for i, s in enumerate(comfort)
                 ]
             }
         }
-        self.assertEqual(_current_state_label(week_schedule, "Woonkamer", "Monday"), "werkdag")
+        self.assertEqual(
+            _current_state_label(week_schedule, "Woonkamer", "Monday", presets), "Comfort"
+        )
 
     def test_current_state_label_custom_when_no_preset_matches(self):
+        presets = {"Comfort": [{"temp_min": 18.0, "temp_max": 22.0}] * 48}
         week_schedule = {
             "Monday": {
                 "Woonkamer": [{"slot": i, "temp_min": 21.0, "temp_max": 24.0} for i in range(48)]
             }
         }
-        self.assertEqual(_current_state_label(week_schedule, "Woonkamer", "Monday"), "aangepast")
+        self.assertEqual(
+            _current_state_label(week_schedule, "Woonkamer", "Monday", presets),
+            _COMFORT_PROFILE_LABEL_CUSTOM,
+        )
+
+    def test_current_state_label_custom_when_no_presets_saved_at_all(self):
+        week_schedule = {
+            "Monday": {
+                "Woonkamer": [{"slot": i, "temp_min": 21.0, "temp_max": 24.0} for i in range(48)]
+            }
+        }
+        self.assertEqual(
+            _current_state_label(week_schedule, "Woonkamer", "Monday", {}),
+            _COMFORT_PROFILE_LABEL_CUSTOM,
+        )
 
     def test_current_state_label_none_when_room_day_absent(self):
-        self.assertIsNone(_current_state_label({}, "Woonkamer", "Monday"))
+        self.assertIsNone(_current_state_label({}, "Woonkamer", "Monday", {}))
 
     # ---- command -> schedule write-through ----
 
+    def _seed_presets(self, presets: dict) -> None:
+        (self.tmp_dir / "room_thermal_schedule.json").write_text(
+            json.dumps({"weekSchedule": {}, "presets": presets}), encoding="utf-8"
+        )
+
     async def test_apply_selection_writes_through_and_returns_room_day(self):
+        economy = [{"temp_min": 15.0, "temp_max": 19.0}] * 48
+        self._seed_presets({"Economy": economy})
         result = await _apply_selection(
             self.emhass_conf,
             self.logger,
             {"woonkamer": "Woonkamer"},
             "woonkamer",
             "Tuesday",
-            "thuiswerkdag_weekend",
+            "Economy",
         )
         self.assertEqual(result, ("Woonkamer", "Tuesday"))
         blob = json.loads((self.tmp_dir / "room_thermal_schedule.json").read_bytes())
-        saved_mins = [s["temp_min"] for s in blob["weekSchedule"]["Tuesday"]["Woonkamer"]]
-        self.assertEqual(saved_mins, _KNOWN_COMFORT_PROFILES["thuiswerkdag_weekend"])
+        saved = blob["weekSchedule"]["Tuesday"]["Woonkamer"]
+        self.assertEqual([s["temp_min"] for s in saved], [15.0] * 48)
+        self.assertEqual([s["temp_max"] for s in saved], [19.0] * 48)
 
     async def test_apply_selection_rejects_unknown_profile(self):
+        self._seed_presets({"Economy": [{"temp_min": 15.0, "temp_max": 19.0}] * 48})
         result = await _apply_selection(
             self.emhass_conf, self.logger, {"woonkamer": "Woonkamer"}, "woonkamer", "Tuesday", "not_a_real_profile"
         )
         self.assertIsNone(result)
-        self.assertFalse((self.tmp_dir / "room_thermal_schedule.json").exists())
+        blob = json.loads((self.tmp_dir / "room_thermal_schedule.json").read_bytes())
+        self.assertEqual(blob["weekSchedule"], {})
+
+    async def test_apply_selection_rejects_custom_label(self):
+        """_COMFORT_PROFILE_LABEL_CUSTOM is never a real preset key - selecting
+        it (an informational-only option) must be a no-op, never a write."""
+        self._seed_presets({"Economy": [{"temp_min": 15.0, "temp_max": 19.0}] * 48})
+        result = await _apply_selection(
+            self.emhass_conf,
+            self.logger,
+            {"woonkamer": "Woonkamer"},
+            "woonkamer",
+            "Tuesday",
+            _COMFORT_PROFILE_LABEL_CUSTOM,
+        )
+        self.assertIsNone(result)
 
     async def test_apply_selection_rejects_unresolvable_room(self):
+        self._seed_presets({"Economy": [{"temp_min": 15.0, "temp_max": 19.0}] * 48})
         result = await _apply_selection(
-            self.emhass_conf, self.logger, {}, "unknown_room", "Tuesday", "werkdag"
+            self.emhass_conf, self.logger, {}, "unknown_room", "Tuesday", "Economy"
         )
         self.assertIsNone(result)
 

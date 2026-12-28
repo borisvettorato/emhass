@@ -24,6 +24,7 @@ import time_machine
 from emhass import forecast as forecast_module
 from emhass import utils
 from emhass.command_line import (
+    _COMFORT_PROFILE_LABEL_CUSTOM,
     ROOM_LAST_KNOWN_TEMP_MAX_GAP_HOURS,
     OptimizationCache,
     OptimizationCacheKey,
@@ -3067,21 +3068,35 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
             "Should publish heating demand for a thermal_source (topology) load",
         )
 
-    def test_label_day_profile_matches_known_presets_and_falls_back_to_custom(self):
-        """_label_day_profile must recognize the two real presets seeded into
-        room_thermal_schedule.json this session (werkdag,
-        thuiswerkdag_weekend) and fall back to "aangepast" for anything
-        that matches neither - never silently guess a wrong preset name."""
-        werkdag = (
-            [17.0] * 13 + [20.0] * 6 + [18.0] * 11 + [19.0] * 4 + [20.0] * 12 + [17.0] * 2
+    def test_label_day_profile_matches_saved_presets_and_falls_back_to_custom(self):
+        """_label_day_profile must recognize the user's own saved presets
+        (room_thermal_schedule.json's "presets" blob) by both min AND max,
+        and fall back to _COMFORT_PROFILE_LABEL_CUSTOM for anything that
+        matches none of them (including an empty/missing presets dict) -
+        never silently guess a wrong preset name."""
+        comfort = [{"temp_min": 17.0, "temp_max": 21.0}] * 48
+        economy = [{"temp_min": 15.0, "temp_max": 19.0}] * 48
+        presets = {"Comfort": comfort, "Economy": economy}
+        self.assertEqual(
+            _label_day_profile([17.0] * 48, [21.0] * 48, presets), "Comfort"
         )
-        thuiswerkdag_weekend = (
-            [17.0] * 13 + [20.0] * 3 + [19.0] * 18 + [20.0] * 12 + [17.0] * 2
+        self.assertEqual(
+            _label_day_profile([15.0] * 48, [19.0] * 48, presets), "Economy"
         )
-        self.assertEqual(_label_day_profile(werkdag), "werkdag")
-        self.assertEqual(_label_day_profile(thuiswerkdag_weekend), "thuiswerkdag_weekend")
-        self.assertEqual(_label_day_profile([18.0] * 48), "aangepast")
-        self.assertEqual(_label_day_profile([17.0] * 24), "aangepast")  # wrong length
+        # Same min as "Comfort" but a different max - min-only matching
+        # would wrongly call this "Comfort" too.
+        self.assertEqual(
+            _label_day_profile([17.0] * 48, [23.0] * 48, presets), _COMFORT_PROFILE_LABEL_CUSTOM
+        )
+        self.assertEqual(
+            _label_day_profile([18.0] * 48, [22.0] * 48, presets), _COMFORT_PROFILE_LABEL_CUSTOM
+        )
+        self.assertEqual(
+            _label_day_profile([17.0] * 24, [21.0] * 24, presets), _COMFORT_PROFILE_LABEL_CUSTOM
+        )  # wrong length
+        self.assertEqual(
+            _label_day_profile([17.0] * 48, [21.0] * 48, {}), _COMFORT_PROFILE_LABEL_CUSTOM
+        )  # no presets saved at all
 
     async def test_publish_comfort_targets_resolves_saved_schedule(self):
         """_publish_comfort_targets must publish the room's CURRENT effective
@@ -3138,11 +3153,11 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         published_series = comfort_calls[0].args[0]
         self.assertAlmostEqual(float(published_series.iloc[0]), 21.5)
         # Per-day-of-week profile labels ride along as attributes - "Monday" is
-        # the only day in this test's schedule_blob, and its array (mostly
-        # 18.0 with one 21.5 slot) matches neither known preset, so it must
-        # be labelled "aangepast" (custom), not silently guessed as one.
+        # the only day in this test's schedule_blob, and this blob's presets
+        # are empty, so it must fall back to the custom label rather than
+        # silently guessing a preset name.
         day_labels = comfort_calls[0].kwargs["extra_attributes"]
-        self.assertEqual(day_labels, {"maandag": "aangepast"})
+        self.assertEqual(day_labels, {"maandag": _COMFORT_PROFILE_LABEL_CUSTOM})
 
     async def test_publish_comfort_targets_absent_without_saved_schedule(self):
         """Zero-config behaviour: a room with no saved room_thermal_schedule.json

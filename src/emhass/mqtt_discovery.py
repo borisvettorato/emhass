@@ -11,9 +11,9 @@ Discovery - the same mechanism standalone apps like Zigbee2MQTT, Tasmota
 and ESPHome use to create real select/number/switch entities in Home
 Assistant without writing a custom Python integration. This module builds
 that for exactly one thing: a `select` entity per (room, day-of-week) pair,
-letting a dashboard assign one of the known named comfort profiles
-(command_line._KNOWN_COMFORT_PROFILES) to that day, backed by the same
-room_thermal_schedule.json / web_server.save_room_schedule_day_logic
+letting a dashboard assign one of the user's own saved comfort presets
+(room_thermal_schedule.json's "presets" blob, edited on thermal_comfort.html)
+to that day, backed by the same room_thermal_schedule.json / web_server.save_room_schedule_day_logic
 already used by thermal_comfort.html and the HTTP /room-schedule/day/<day>
 endpoint - so there is exactly one implementation of "write this room+day's
 schedule," never two.
@@ -30,7 +30,11 @@ from __future__ import annotations
 
 import logging
 
-from emhass.command_line import _KNOWN_COMFORT_PROFILES, _SCHEDULE_DAYS_NL, _label_day_profile
+from emhass.command_line import (
+    _COMFORT_PROFILE_LABEL_CUSTOM,
+    _SCHEDULE_DAYS_NL,
+    _label_day_profile,
+)
 from emhass.persistence import (
     load_json_blob,
     save_room_schedule_day_logic,
@@ -90,16 +94,18 @@ async def _rooms_in_schedule(emhass_conf: dict, logger: logging.Logger) -> list[
     return rooms
 
 
-def build_discovery_payload(room_name: str, day_en: str, topics: dict[str, str]) -> dict:
+def build_discovery_payload(room_name: str, day_en: str, topics: dict[str, str], options: list[str]) -> dict:
     """The MQTT Discovery config payload for one (room, day) select entity.
 
     Field names/shape confirmed against
     https://www.home-assistant.io/integrations/select.mqtt/ : command_topic
     and options are required; unique_id is required for device grouping.
-    "aangepast" (a day whose stored data matches neither known profile) is
-    never a selectable option - only the two real presets are, matching
-    _KNOWN_COMFORT_PROFILES. A day reported as "aangepast" simply won't
-    match any of this entity's own options until one is (re)picked.
+
+    ``options`` is the caller's own saved preset names (room_thermal_schedule.json's
+    "presets" blob, edited on thermal_comfort.html) plus _COMFORT_PROFILE_LABEL_CUSTOM
+    - always present so a day matching no real preset still has a reportable,
+    declared state, but picking it is a no-op (see _apply_selection: it is never a
+    key in the presets dict, so it always falls into the "unknown profile" branch).
 
     `object_id` is set explicitly, same reasoning as the deadline-hour
     payload below: a dashboard built ahead of deployment (e.g. a "mom's
@@ -114,7 +120,7 @@ def build_discovery_payload(room_name: str, day_en: str, topics: dict[str, str])
         "unique_id": f"emhass_{object_id}",
         "command_topic": topics["command"],
         "state_topic": topics["state"],
-        "options": list(_KNOWN_COMFORT_PROFILES.keys()),
+        "options": options,
         "device": _DEVICE_BLOCK,
     }
 
@@ -126,7 +132,7 @@ def comfort_profile_entity_id(room_name: str, day_en: str) -> str:
     return f"select.emhass_{_object_id(room_name, day_en)}"
 
 
-def _current_state_label(week_schedule: dict, room_name: str, day_en: str) -> str | None:
+def _current_state_label(week_schedule: dict, room_name: str, day_en: str, presets: dict) -> str | None:
     """_label_day_profile's result for this room+day, or None if that day
     has no entry for this room at all (nothing to report yet)."""
     day_sched = week_schedule.get(day_en)
@@ -134,7 +140,21 @@ def _current_state_label(week_schedule: dict, room_name: str, day_en: str) -> st
     if not slots:
         return None
     day_min_temps = [s.get("temp_min") for s in slots if isinstance(s, dict)]
-    return _label_day_profile(day_min_temps)
+    day_max_temps = [s.get("temp_max") for s in slots if isinstance(s, dict)]
+    return _label_day_profile(day_min_temps, day_max_temps, presets)
+
+
+def _presets_from_blob(blob: object) -> dict:
+    """The "presets" dict of a loaded room_thermal_schedule.json blob, or {}
+    for a missing/malformed one - never raises."""
+    presets = blob.get("presets") if isinstance(blob, dict) else None
+    return presets if isinstance(presets, dict) else {}
+
+
+def _comfort_profile_options(presets: dict) -> list[str]:
+    """The select's full options list: every saved preset name, plus the
+    always-present, never-a-real-preset _COMFORT_PROFILE_LABEL_CUSTOM."""
+    return [*presets.keys(), _COMFORT_PROFILE_LABEL_CUSTOM]
 
 
 async def publish_discovery_configs(client, emhass_conf: dict, logger: logging.Logger, discovery_prefix: str) -> list[dict[str, str]]:
@@ -142,11 +162,13 @@ async def publish_discovery_configs(client, emhass_conf: dict, logger: logging.L
     in the persisted schedule. Returns the list of topic dicts published,
     so the caller can subscribe to exactly those command topics."""
     rooms = await _rooms_in_schedule(emhass_conf, logger)
+    blob = await load_json_blob(emhass_conf, "room_thermal_schedule.json", logger, default={})
+    options = _comfort_profile_options(_presets_from_blob(blob))
     published: list[dict[str, str]] = []
     for room_name in rooms:
         for day_en in _SCHEDULE_DAYS_EN:
             topics = _topics(discovery_prefix, room_name, day_en)
-            payload = build_discovery_payload(room_name, day_en, topics)
+            payload = build_discovery_payload(room_name, day_en, topics, options)
             await client.publish(topics["config"], payload=_to_json(payload), retain=True)
             published.append({**topics, "room": room_name, "day": day_en})
     logger.info("mqtt_discovery: published %d discovery configs", len(published))
@@ -161,8 +183,9 @@ async def publish_current_states(client, emhass_conf: dict, logger: logging.Logg
     week_schedule = blob.get("weekSchedule") if isinstance(blob, dict) else {}
     if not isinstance(week_schedule, dict):
         week_schedule = {}
+    presets = _presets_from_blob(blob)
     for topics in topics_list:
-        label = _current_state_label(week_schedule, topics["room"], topics["day"])
+        label = _current_state_label(week_schedule, topics["room"], topics["day"], presets)
         if label is None:
             continue
         await client.publish(topics["state"], payload=label, retain=True)
@@ -177,7 +200,12 @@ async def publish_one_current_state(
     topics = _topics(discovery_prefix, room_name, day_en)
     blob = await load_json_blob(emhass_conf, "room_thermal_schedule.json", logger, default={})
     week_schedule = blob.get("weekSchedule") if isinstance(blob, dict) else {}
-    label = _current_state_label(week_schedule if isinstance(week_schedule, dict) else {}, room_name, day_en)
+    label = _current_state_label(
+        week_schedule if isinstance(week_schedule, dict) else {},
+        room_name,
+        day_en,
+        _presets_from_blob(blob),
+    )
     if label is not None:
         await client.publish(topics["state"], payload=label, retain=True)
 
@@ -220,17 +248,22 @@ async def _apply_selection(
     """Translate an incoming (room_slug, day, profile_name) selection into a
     real schedule write via the shared save_room_schedule_day_logic.
     Returns (room_name, day_en) on success for the caller to re-publish
-    that entity's state, or None if the selection was not a known profile
-    or the room could not be resolved."""
-    profile = _KNOWN_COMFORT_PROFILES.get(profile_name)
-    if profile is None:
+    that entity's state, or None if the selection was not one of the
+    user's own saved presets (_COMFORT_PROFILE_LABEL_CUSTOM included - it
+    is never a real preset key, so picking it is always a no-op) or the
+    room could not be resolved."""
+    blob = await load_json_blob(emhass_conf, "room_thermal_schedule.json", logger, default={})
+    profile = _presets_from_blob(blob).get(profile_name)
+    if not isinstance(profile, list):
         logger.warning("mqtt_discovery: unknown profile %r selected, ignoring", profile_name)
         return None
     room_name = room_slug_to_name.get(room_slug)
     if room_name is None:
         logger.warning("mqtt_discovery: could not resolve room slug %r, ignoring", room_slug)
         return None
-    ok = await save_room_schedule_day_logic(emhass_conf, logger, day_en, room_name, list(profile), None)
+    min_temps = [slot.get("temp_min") for slot in profile]
+    max_temps = [slot.get("temp_max") for slot in profile]
+    ok = await save_room_schedule_day_logic(emhass_conf, logger, day_en, room_name, min_temps, max_temps)
     if not ok:
         logger.error("mqtt_discovery: failed to save %s/%s = %s", room_name, day_en, profile_name)
         return None

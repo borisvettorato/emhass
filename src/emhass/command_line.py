@@ -8866,22 +8866,12 @@ async def _publish_manual_load_actions(ctx: PublishContext, commitments: dict) -
         )
 
 
-#: Named presets seeded into room_thermal_schedule.json this session (see
-#: thermal_comfort.html / utils.flatten_room_schedule) - used only to derive
-#: a human-readable label per day of the week for _publish_comfort_targets.
-#: Read-only classification of already-persisted data: never written back,
-#: and a day matching neither preset (the user dragged it directly in
-#: thermal_comfort.html) is labelled _COMFORT_PROFILE_LABEL_CUSTOM rather
-#: than guessing.
-_KNOWN_COMFORT_PROFILES: dict[str, list[float]] = {
-    "werkdag": (
-        [17.0] * 13 + [20.0] * 6 + [18.0] * 11 + [19.0] * 4 + [20.0] * 12 + [17.0] * 2
-    ),
-    "thuiswerkdag_weekend": (
-        [17.0] * 13 + [20.0] * 3 + [19.0] * 18 + [20.0] * 12 + [17.0] * 2
-    ),
-}
-_COMFORT_PROFILE_LABEL_CUSTOM = "aangepast"
+#: Label for a day whose persisted schedule matches none of the user's own
+#: saved presets (room_thermal_schedule.json's "presets" blob, edited on
+#: thermal_comfort.html) - never a real preset name, so it is always safe
+#: to offer as an extra, inert "no real preset applies here" option
+#: alongside the user's own preset names.
+_COMFORT_PROFILE_LABEL_CUSTOM = "Aangepast"
 _COMFORT_PROFILE_MATCH_TOLERANCE_C = 0.05
 _SCHEDULE_DAYS_NL = {
     "Monday": "maandag",
@@ -8894,16 +8884,28 @@ _SCHEDULE_DAYS_NL = {
 }
 
 
-def _label_day_profile(day_min_temps: list) -> str:
-    """Classify one day's persisted 48-slot min-temperature array against
-    _KNOWN_COMFORT_PROFILES (small tolerance for float round-tripping
-    through JSON), or _COMFORT_PROFILE_LABEL_CUSTOM if it matches none."""
-    for name, profile in _KNOWN_COMFORT_PROFILES.items():
-        if len(day_min_temps) == len(profile) and all(
-            abs(float(a) - b) < _COMFORT_PROFILE_MATCH_TOLERANCE_C
-            for a, b in zip(day_min_temps, profile, strict=True)
-        ):
-            return name
+def _label_day_profile(day_min_temps: list, day_max_temps: list, presets: dict) -> str:
+    """Classify one day's persisted 48-slot min/max-temperature arrays
+    against the user's own saved presets (room_thermal_schedule.json's
+    "presets" blob, edited on thermal_comfort.html; small tolerance for
+    float round-tripping through JSON), or _COMFORT_PROFILE_LABEL_CUSTOM if
+    it matches none (including when there are no presets at all)."""
+    if isinstance(presets, dict):
+        for name, profile in presets.items():
+            if (
+                isinstance(profile, list)
+                and len(day_min_temps) == len(profile)
+                and len(day_max_temps) == len(profile)
+                and all(
+                    isinstance(slot, dict)
+                    and abs(float(mn) - float(slot.get("temp_min", float("nan"))))
+                    < _COMFORT_PROFILE_MATCH_TOLERANCE_C
+                    and abs(float(mx) - float(slot.get("temp_max", float("nan"))))
+                    < _COMFORT_PROFILE_MATCH_TOLERANCE_C
+                    for mn, mx, slot in zip(day_min_temps, day_max_temps, profile, strict=True)
+                )
+            ):
+                return name
     return _COMFORT_PROFILE_LABEL_CUSTOM
 
 
@@ -8914,7 +8916,7 @@ async def _publish_comfort_targets(ctx: PublishContext, opt_res_latest: pd.DataF
     /room-schedule endpoints) - so a simple Home Assistant dashboard can
     show "today's target temperature" without visiting EMHASS's own page.
     Each day of the week also rides along as an attribute (see
-    _label_day_profile) - e.g. "maandag": "werkdag" - so the same dashboard
+    _label_day_profile) - e.g. "maandag": "Comfort" - so the same dashboard
     can show the whole week's pattern, not just today's live number.
 
     Derived (not an opt_res column), published as a side-effect without
@@ -8933,6 +8935,9 @@ async def _publish_comfort_targets(ctx: PublishContext, opt_res_latest: pd.DataF
     week_schedule = schedule_blob.get("weekSchedule") if isinstance(schedule_blob, dict) else None
     if not isinstance(week_schedule, dict) or not week_schedule:
         return
+    presets = schedule_blob.get("presets") if isinstance(schedule_blob, dict) else None
+    if not isinstance(presets, dict):
+        presets = {}
     time_zone = ctx.input_data_dict.get("retrieve_hass_conf", {}).get("time_zone") or "UTC"
     now_utc = pd.Timestamp(utils._get_now())
     try:
@@ -8967,7 +8972,8 @@ async def _publish_comfort_targets(ctx: PublishContext, opt_res_latest: pd.DataF
             if not slots:
                 continue
             day_min_temps = [s.get("temp_min") for s in slots if isinstance(s, dict)]
-            day_labels[day_nl] = _label_day_profile(day_min_temps)
+            day_max_temps = [s.get("temp_max") for s in slots if isinstance(s, dict)]
+            day_labels[day_nl] = _label_day_profile(day_min_temps, day_max_temps, presets)
         entity_conf = custom_target[k]
         await ctx.rh.post_data(
             pd.Series([min_temps[0]], index=[opt_res_latest.index[ctx.idx]]),

@@ -3366,6 +3366,15 @@ async def perfect_forecast_optim(
         filename = default_csv_filename
     if not debug:
         _write_results(input_data_dict, opt_res, filename)
+
+    # Record last_run/plan BEFORE the (slower, network-dependent) HA publish
+    # step below - a caller whose own HTTP timeout is tighter than a long
+    # solve + publish can drop the connection and cancel this coroutine
+    # partway through; recording first means last_run/the plan are never
+    # lost to that, whatever happens to the publish afterward.
+    _log_optimization_summary(input_data_dict, logger)
+    _record_optim_snapshot(input_data_dict, last_run.ACTION_PERFECT_OPTIM, opt_res, _t0, logger)
+
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
     else:
@@ -3376,9 +3385,6 @@ async def perfect_forecast_optim(
         with stage_timer(input_data_dict["stage_times"], "publish", logger):
             # Trigger the publish function, save entity data and not post to HA
             await publish_data(input_data_dict, logger, entity_save=True, dont_post=True)
-
-    _log_optimization_summary(input_data_dict, logger)
-    _record_optim_snapshot(input_data_dict, last_run.ACTION_PERFECT_OPTIM, opt_res, _t0, logger)
 
     return opt_res
 
@@ -6685,6 +6691,16 @@ async def dayahead_forecast_optim(
     if not debug:
         _write_results(input_data_dict, opt_res_dayahead, filename)
 
+    # Record last_run/plan BEFORE the (slower, network-dependent) HA publish
+    # step below - a caller whose own HTTP timeout is tighter than a long
+    # solve + publish can drop the connection and cancel this coroutine
+    # partway through; recording first means last_run/the plan are never
+    # lost to that, whatever happens to the publish afterward.
+    _log_optimization_summary(input_data_dict, logger)
+    _record_optim_snapshot(
+        input_data_dict, last_run.ACTION_DAYAHEAD_OPTIM, opt_res_dayahead, _t0, logger
+    )
+
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
     else:
@@ -6695,11 +6711,6 @@ async def dayahead_forecast_optim(
         with stage_timer(input_data_dict["stage_times"], "publish", logger):
             # Trigger the publish function, save entity data and not post to HA
             await publish_data(input_data_dict, logger, entity_save=True, dont_post=True)
-
-    _log_optimization_summary(input_data_dict, logger)
-    _record_optim_snapshot(
-        input_data_dict, last_run.ACTION_DAYAHEAD_OPTIM, opt_res_dayahead, _t0, logger
-    )
 
     return opt_res_dayahead
 
@@ -7185,6 +7196,16 @@ async def naive_mpc_optim(
     if not debug:
         _write_results(input_data_dict, opt_res_naive_mpc, filename, first_time_step_effective_time)
 
+    # Record last_run/plan BEFORE the (slower, network-dependent) HA publish
+    # step below - a caller whose own HTTP timeout is tighter than a long
+    # solve + publish can drop the connection and cancel this coroutine
+    # partway through; recording first means last_run/the plan are never
+    # lost to that, whatever happens to the publish afterward.
+    _log_optimization_summary(input_data_dict, logger)
+    _record_optim_snapshot(
+        input_data_dict, last_run.ACTION_NAIVE_MPC_OPTIM, opt_res_naive_mpc, _t0, logger
+    )
+
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
     else:
@@ -7195,11 +7216,6 @@ async def naive_mpc_optim(
         with stage_timer(input_data_dict["stage_times"], "publish", logger):
             # Trigger the publish function, save entity data and not post to HA
             await publish_data(input_data_dict, logger, entity_save=True, dont_post=True)
-
-    _log_optimization_summary(input_data_dict, logger)
-    _record_optim_snapshot(
-        input_data_dict, last_run.ACTION_NAIVE_MPC_OPTIM, opt_res_naive_mpc, _t0, logger
-    )
 
     return opt_res_naive_mpc
 

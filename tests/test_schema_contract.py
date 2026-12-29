@@ -14,11 +14,22 @@ _NODE = shutil.which("node")
 _NODE_TIMEOUT_S = 120
 
 # Keys in config_defaults.json with no param_definitions.json entry.
-# These are ML-subsystem parameters not represented in the UI schema.
+# Either ML-subsystem parameters not represented in the UI schema, or
+# runtime-only optim_conf overrides a push script fills in every cycle
+# (never hand-edited on the config page, so no GUI entry is needed) - see
+# AGENTS.md Section 3 rule 4 on param_definitions.json being additive-only:
+# these were deliberately left undeclared rather than exempted after the
+# fact, same intent either way.
 _KNOWN_UNDECLARED_DEFAULTS = frozenset(
     {
         "data_path",
         "deferrable_load_groups",
+        "ev_battery_scheduled_discharge_kwh",
+        "ev_battery_scheduled_discharge_steps",
+        "ev_battery_soc_floor_fractions",
+        "ev_battery_soc_floor_steps",
+        "ev_battery_soc_init",
+        "ev_battery_unavailable_windows",
         "model_type",
         "num_lags",
         "perform_backtest",

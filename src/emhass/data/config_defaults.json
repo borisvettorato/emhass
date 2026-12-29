@@ -345,6 +345,9 @@
   "heatpump_room_temp_sensors": [
     ""
   ],
+  "heatpump_room_temp_sensors_fallback": [
+    ""
+  ],
   "heatpump_room_thermal_inertia_time_constant": [
     2.0
   ],

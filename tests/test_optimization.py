@@ -20838,6 +20838,247 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
         outside_window[20:23] = False
         self.assertFalse(np.any(on_mask & outside_window))
 
+    def _ev_battery_base_conf(self, n, power_ub, min_power, capacity_kwh, min_soc, soc_init):
+        """Shared def_load_config/optim_conf setup for the ev_battery
+        scheduled-discharge tests below - mirrors
+        test_weather_curve_minlp_scip_ev_charger_variable_power's own
+        harness, swapping load 1's config for an ev_battery block."""
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = True
+        self.optim_conf["number_of_ev_chargers"] = 1
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 2
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0, power_ub]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0, min_power]
+        self.optim_conf["is_electric_load"] = [True, True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None, None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False, True]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False, False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0, 0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0, 0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0, 0]
+        self.optim_conf["set_deferrable_max_startups"] = [0, 0]
+        self.optim_conf["def_minimum_on_time"] = [0, 0]
+        self.optim_conf["def_minimum_off_time"] = [0, 0]
+        self.optim_conf["load_type"] = ["", "fixed_power_non_splittable"]
+        self.optim_conf["def_load_config"] = [
+            {"thermal_battery": thermal_config},
+            {"ev_battery": {"capacity_kwh": capacity_kwh, "min_soc": min_soc, "max_soc": 1.0}},
+        ]
+        self.optim_conf["ev_battery_soc_init"] = [soc_init]
+        self.optim_conf["ev_battery_unavailable_windows"] = [[]]
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_ev_battery_scheduled_discharge(self):
+        """The ev_battery scheduled-discharge virtual battery (see
+        utils._append_ev_deferrable_loads's "ev_battery" block and
+        optimization_minlp.py's k_ev branch) must keep SOC within
+        [min_soc, max_soc] at every step around a known future discharge
+        event (a trip), and should charge preferentially in the cheapest
+        reachable window before that event - not wait for a fixed per-cycle
+        deadline the old window/target-energy branch needed."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)
+        min_power, power_ub = 1380.0, 11000.0
+        capacity_kwh, min_soc, soc_init = 50.0, 0.1, 0.2
+        discharge_step, discharge_kwh = 30, 10.0
+        self._ev_battery_base_conf(n, power_ub, min_power, capacity_kwh, min_soc, soc_init)
+        self.optim_conf["ev_battery_scheduled_discharge_steps"] = [[discharge_step]]
+        self.optim_conf["ev_battery_scheduled_discharge_kwh"] = [[discharge_kwh]]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.30
+        unit_load_cost[10:18] = 0.01  # one clearly cheapest window, well before the discharge at step 30
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        p_ev = res["P_deferrable1"].to_numpy(dtype=float)
+        dt_h = float(opt.time_step)
+        capacity_wh = capacity_kwh * 1000.0
+        soc_wh = soc_init * capacity_wh
+        soc_trace = []
+        for t in range(n):
+            soc_wh = soc_wh + p_ev[t] * dt_h
+            if t == discharge_step:
+                soc_wh -= discharge_kwh * 1000.0
+            soc_trace.append(soc_wh)
+        soc_trace = np.array(soc_trace)
+        # Safety: SOC never dips below the configured floor (or above the
+        # ceiling) at any step - the property a flat per-cycle energy target
+        # cannot guarantee in general.
+        self.assertTrue(np.all(soc_trace >= min_soc * capacity_wh - 1.0))
+        self.assertTrue(np.all(soc_trace <= capacity_wh + 1.0))
+        # Economic: with nothing else competing, charging should land in the
+        # cheap window, not spread arbitrarily elsewhere before the discharge.
+        self.assertTrue(np.sum(p_ev) > 0)
+        self.assertAlmostEqual(
+            float(np.sum(p_ev) * dt_h), float(np.sum(p_ev[10:18]) * dt_h), delta=50.0
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_ev_battery_cross_day_economics(self):
+        """Two scheduled discharge events (two trips, e.g. tomorrow and the
+        day after) must both be survived (SOC never dips below min_soc, the
+        safety property a naive "sum both days into one far deadline" fix
+        would NOT guarantee if prices were reversed - see this session's own
+        discussion). When the window before the FIRST event is cheaper than
+        the window between the two events, the solver should pre-charge more
+        than the first event alone strictly requires, anticipating the
+        second one - the cross-day economic property the old per-cycle
+        nearest-deadline logic missed entirely."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)
+        min_power, power_ub = 1380.0, 11000.0
+        capacity_kwh, min_soc, soc_init = 50.0, 0.0, 0.2  # 10 kWh in the battery to start
+        step_a, kwh_a = 20, 20.0
+        step_b, kwh_b = 40, 20.0
+
+        def run(cheap_before_a: bool):
+            self._ev_battery_base_conf(n, power_ub, min_power, capacity_kwh, min_soc, soc_init)
+            self.optim_conf["ev_battery_scheduled_discharge_steps"] = [[step_a, step_b]]
+            self.optim_conf["ev_battery_scheduled_discharge_kwh"] = [[kwh_a, kwh_b]]
+            opt = self.create_optimization()
+            df = self.prepare_forecast_data()
+            df = df.copy()
+            df["outdoor_temperature_forecast"] = outdoor_temps
+            unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+            unit_load_cost[:] = 0.30
+            if cheap_before_a:
+                unit_load_cost[5:13] = 0.01  # cheap before step_a, expensive between a and b
+            else:
+                unit_load_cost[25:33] = 0.01  # expensive before step_a, cheap between a and b
+            unit_prod_price = np.full(n, 0.05)
+            res = opt.perform_optimization(
+                df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+            )
+            self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+            p_ev = res["P_deferrable1"].to_numpy(dtype=float)
+            dt_h = float(opt.time_step)
+            capacity_wh = capacity_kwh * 1000.0
+            soc_wh = soc_init * capacity_wh
+            soc_trace = []
+            for t in range(n):
+                soc_wh = soc_wh + p_ev[t] * dt_h
+                if t == step_a:
+                    soc_wh -= kwh_a * 1000.0
+                if t == step_b:
+                    soc_wh -= kwh_b * 1000.0
+                soc_trace.append(soc_wh)
+            soc_trace = np.array(soc_trace)
+            self.assertTrue(np.all(soc_trace >= min_soc * capacity_wh - 1.0))
+            self.assertTrue(np.all(soc_trace <= capacity_wh + 1.0))
+            charged_before_a = float(np.sum(p_ev[:step_a]) * dt_h)
+            return charged_before_a
+
+        charged_before_a_cheap_first = run(cheap_before_a=True)
+        charged_before_a_expensive_first = run(cheap_before_a=False)
+        # Safety (both runs): already checked above (SOC bounds). Economics:
+        # when charging early is the cheap option, the solver pre-charges
+        # well past the bare 10 kWh the first trip alone requires (10 kWh in
+        # the battery, 20 kWh needed - the minimum to survive step_a);
+        # when charging early is the expensive option, it should charge only
+        # close to that bare minimum and leave the rest for the later cheap
+        # window.
+        bare_minimum_wh = (kwh_a - soc_init * capacity_kwh) * 1000.0
+        self.assertGreater(charged_before_a_cheap_first, bare_minimum_wh + 5000.0)
+        self.assertLess(charged_before_a_expensive_first, bare_minimum_wh + 3000.0)
+        self.assertGreater(
+            charged_before_a_cheap_first, charged_before_a_expensive_first + 5000.0
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_ev_battery_soc_floor(self):
+        """The ev_battery SOC floor (ev_battery_soc_floor_steps/_fractions -
+        "weekly schedule"/"single charge" modes: reach P% by step T, no known
+        trip duration or return time, so neither a discharge event nor an
+        unavailable window applies) must make the solver reach the floor by
+        the given step, charging preferentially in the cheapest reachable
+        window beforehand - independent of, and not to be confused with, the
+        scheduled-discharge mechanism covered by the tests above."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)
+        min_power, power_ub = 1380.0, 11000.0
+        capacity_kwh, min_soc, soc_init = 50.0, 0.1, 0.2
+        floor_step, floor_fraction = 20, 0.8
+        self._ev_battery_base_conf(n, power_ub, min_power, capacity_kwh, min_soc, soc_init)
+        self.optim_conf["ev_battery_scheduled_discharge_steps"] = [[]]
+        self.optim_conf["ev_battery_scheduled_discharge_kwh"] = [[]]
+        self.optim_conf["ev_battery_soc_floor_steps"] = [[floor_step]]
+        self.optim_conf["ev_battery_soc_floor_fractions"] = [[floor_fraction]]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.30
+        unit_load_cost[5:13] = 0.01  # cheap window well before the floor step; expensive after
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        p_ev = res["P_deferrable1"].to_numpy(dtype=float)
+        dt_h = float(opt.time_step)
+        capacity_wh = capacity_kwh * 1000.0
+        soc_wh = soc_init * capacity_wh
+        soc_trace = []
+        for t in range(n):
+            soc_wh = soc_wh + p_ev[t] * dt_h
+            soc_trace.append(soc_wh)
+        soc_trace = np.array(soc_trace)
+        # The floor itself: SOC at (and after, since nothing discharges it
+        # back down here) the floor step must be >= the required fraction.
+        self.assertGreaterEqual(soc_trace[floor_step], floor_fraction * capacity_wh - 1.0)
+        # Economics: with a clear cheap window before the floor and nothing
+        # else competing, charging should concentrate there rather than
+        # spread arbitrarily (or happen in the expensive window after).
+        self.assertAlmostEqual(
+            float(np.sum(p_ev[: floor_step]) * dt_h),
+            float(np.sum(p_ev[5:13]) * dt_h),
+            delta=50.0,
+        )
+        self.assertAlmostEqual(float(np.sum(p_ev[floor_step:]) * dt_h), 0.0, delta=50.0)
+
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )

@@ -564,6 +564,21 @@
   "ev_charge_power_max_3_phase": [
     11000
   ],
+  "ev_battery_capacity_kwh": [
+    50.0
+  ],
+  "ev_battery_min_soc": [
+    0.1
+  ],
+  "ev_battery_max_soc": [
+    1.0
+  ],
+  "ev_battery_soc_init": [],
+  "ev_battery_scheduled_discharge_steps": [],
+  "ev_battery_scheduled_discharge_kwh": [],
+  "ev_battery_unavailable_windows": [],
+  "ev_battery_soc_floor_steps": [],
+  "ev_battery_soc_floor_fractions": [],
   "arx_model_refit_enabled": false,
   "arx_model_refit_window_days": "",
   "arx_model_forgetting_factor": 0.995,

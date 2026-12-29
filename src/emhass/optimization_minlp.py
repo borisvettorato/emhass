@@ -152,6 +152,18 @@ def _weather_curve_room_indices(optim_conf: dict) -> list[int]:
     return out
 
 
+def _ev_battery_load_indices(optim_conf: dict) -> list[int]:
+    """Deferrable-load indices carrying an ``ev_battery`` config block
+    (``utils._append_ev_deferrable_loads``) - dispatched with the dedicated
+    SOC-recursion branch instead of the generic window/target-energy one."""
+    def_load_config = optim_conf.get("def_load_config", []) or []
+    out = []
+    for k, cfg in enumerate(def_load_config):
+        if isinstance(cfg, dict) and isinstance(cfg.get("ev_battery"), dict):
+            out.append(k)
+    return out
+
+
 def _check_battery_eligibility(optim_conf: dict, plant_conf: dict) -> str | None:
     """Scoped battery support: exactly one battery, one (non-hybrid) inverter,
     none of the real MILP's optional extras (ramp-rate dynamics, self-discharge,
@@ -392,6 +404,8 @@ def perform_minlp_optimization(
     k_room = _weather_curve_room_indices(optim_conf)[0]
     hc = optim_conf["def_load_config"][k_room]["thermal_battery"]
     rc_params = _room_thermal_params(hc)
+    ev_battery_indices = _ev_battery_load_indices(optim_conf)
+    k_ev = ev_battery_indices[0] if ev_battery_indices else None
     n = opt.num_timesteps
     dt_h = float(opt.time_step)
     nominal_power_hp = float(plant_conf.get("heatpump_nominal_power", 0.0) or 0.0)
@@ -690,6 +704,78 @@ def perform_minlp_optimization(
     p_def_var: dict[int, list] = {}
     for j in range(num_loads):
         if j == k_room:
+            continue
+        if k_ev is not None and j == k_ev:
+            # Scheduled-discharge virtual battery (see utils._append_ev_deferrable_loads's
+            # "ev_battery" block): replaces the generic window/target-energy
+            # branch below entirely for this load - operating_hours/start_steps/
+            # end_steps are not read here, the SOC bounds plus known future
+            # discharge (each trip) are what drives charging, letting the
+            # solver pick genuinely the cheapest reachable slot(s) across the
+            # whole horizon instead of a single per-cycle deadline.
+            # capacity/min_soc/max_soc are static, build-time config (nested
+            # under def_load_config, mirroring thermal_battery's convention).
+            # soc_init/scheduled_discharge_*/unavailable_windows are runtime
+            # overrides the MPC push script fills in every cycle - read FLAT
+            # from optim_conf (per-charger lists, index 0: exactly one EV
+            # charger is enforced by _check_ev_eligibility), the same
+            # mechanism operating_hours_of_each_deferrable_load already uses,
+            # since _append_ev_deferrable_loads builds the nested dict once
+            # at config-build time, before any per-request override exists.
+            ev_cfg = optim_conf["def_load_config"][j]["ev_battery"]
+            power_ub = float(nominal_powers[j] or 0.0)
+            min_power = float(min_powers[j] or 0.0) if j < len(min_powers) else 0.0
+            capacity_wh = float(ev_cfg.get("capacity_kwh", 0.0) or 0.0) * 1000.0
+            soc_min = float(ev_cfg.get("min_soc", 0.0) or 0.0)
+            soc_max = float(ev_cfg.get("max_soc", 1.0) or 1.0)
+            soc_init_cfg = optim_conf.get("ev_battery_soc_init") or []
+            soc_init_ev = float(soc_init_cfg[0]) if soc_init_cfg and soc_init_cfg[0] is not None else soc_min
+            discharge_steps_cfg = optim_conf.get("ev_battery_scheduled_discharge_steps") or []
+            discharge_kwh_cfg = optim_conf.get("ev_battery_scheduled_discharge_kwh") or []
+            discharge_steps = [int(s) for s in (discharge_steps_cfg[0] if discharge_steps_cfg else [])]
+            discharge_kwh = [float(v) for v in (discharge_kwh_cfg[0] if discharge_kwh_cfg else [])]
+            discharge_at = {
+                s: discharge_kwh[i] * 1000.0
+                for i, s in enumerate(discharge_steps)
+                if i < len(discharge_kwh)
+            }
+            unavailable_windows_cfg = optim_conf.get("ev_battery_unavailable_windows") or []
+            unavailable_windows = [
+                (int(w[0]), int(w[1]))
+                for w in (unavailable_windows_cfg[0] if unavailable_windows_cfg else [])
+                if len(w) == 2
+            ]
+            # One-sided SOC floor by a given step (charging-modes "weekly
+            # schedule" / "single charge": reach P% by departure time T, with
+            # no known trip duration or return time - so neither a discharge
+            # event nor an unavailable window applies, only a lower bound at
+            # that one step). Independent of, and combinable with, the
+            # discharge/unavailable mechanism above.
+            floor_steps_cfg = optim_conf.get("ev_battery_soc_floor_steps") or []
+            floor_fractions_cfg = optim_conf.get("ev_battery_soc_floor_fractions") or []
+            floor_steps = [int(s) for s in (floor_steps_cfg[0] if floor_steps_cfg else [])]
+            floor_fractions = [float(v) for v in (floor_fractions_cfg[0] if floor_fractions_cfg else [])]
+            floor_at = {
+                s: floor_fractions[i] * capacity_wh
+                for i, s in enumerate(floor_steps)
+                if i < len(floor_fractions)
+            }
+            min_energy_ev = soc_min * capacity_wh
+            max_energy_ev = soc_max * capacity_wh
+            p_def_var[j] = [m.addVar(lb=0.0, ub=power_ub, name=f"p_def_{j}_{t}") for t in range(n)]
+            on_bin = [m.addVar(vtype="B", name=f"defon_{j}_{t}") for t in range(n)]
+            soc_prev_ev = soc_init_ev * capacity_wh
+            for t in range(n):
+                unavailable = any(lo <= t < hi for lo, hi in unavailable_windows)
+                if unavailable:
+                    m.addCons(p_def_var[j][t] == 0.0)
+                else:
+                    m.addCons(p_def_var[j][t] >= min_power * on_bin[t])
+                    m.addCons(p_def_var[j][t] <= power_ub * on_bin[t])
+                step_lb = max(min_energy_ev, floor_at[t]) if t in floor_at else min_energy_ev
+                soc_t = m.addVar(lb=step_lb, ub=max_energy_ev, name=f"ev_soc_{j}_{t}")
+                m.addCons(soc_t == soc_prev_ev + p_def_var[j][t] * dt_h - discharge_at.get(t, 0.0))
+                soc_prev_ev = soc_t
             continue
         power_raw = nominal_powers[j]
         # A list nominal_power_of_deferrable_loads[j] is the real MILP's own

@@ -629,6 +629,19 @@ class OptimizationCache:
             "def_current_operating_timesteps",
             "minimum_power_of_deferrable_loads",
             "cost_forecast_per_deferrable_load",
+            # EV scheduled-discharge virtual-battery overrides (minlp_scip
+            # only): soc_init and the trip-derived discharge/unavailable
+            # arrays change every MPC cycle by design, like the deferrable-load
+            # timing keys above - excluded so they don't bust the cache on
+            # every push even though, unlike those, minlp_scip always rebuilds
+            # its own pyscipopt model from scratch regardless of a cache hit.
+            "ev_battery_soc_init",
+            "ev_battery_capacity_kwh",
+            "ev_battery_scheduled_discharge_steps",
+            "ev_battery_scheduled_discharge_kwh",
+            "ev_battery_unavailable_windows",
+            "ev_battery_soc_floor_steps",
+            "ev_battery_soc_floor_fractions",
             # shared_thermal_tanks has its own structural hash field above
             "shared_thermal_tanks",
             # deferrable_load_groups has its own explicit field below, which keys a

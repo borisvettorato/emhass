@@ -11473,13 +11473,38 @@ async def _append_ev_deferrable_loads(params: dict, logger: logging.Logger) -> N
     )
     ev_phase = check_def_loads(num_chargers, optim_conf, "", "ev_charger_phase", logger)
 
+    # ev_battery static config: capacity/min_soc/max_soc only, per charger,
+    # normal defaults-padding via check_def_loads. soc_init/
+    # scheduled_discharge_*/unavailable_windows are runtime-only overrides the
+    # MPC push script fills in per cycle - these are NOT read into this nested
+    # dict (build_params/this function runs once per persisted-config build,
+    # before any per-request runtime override is known), they are read flat
+    # from optim_conf directly by optimization_minlp.py's ev_battery branch,
+    # exactly like operating_hours_of_each_deferrable_load already is -
+    # treat_runtimeparams wires them from the request payload into
+    # params["optim_conf"] the same way (see its
+    # operating_hours_of_each_deferrable_load handling).
+    ev_battery_capacity = check_def_loads(num_chargers, optim_conf, 50.0, "ev_battery_capacity_kwh", logger)
+    ev_battery_min_soc = check_def_loads(num_chargers, optim_conf, 0.1, "ev_battery_min_soc", logger)
+    ev_battery_max_soc = check_def_loads(num_chargers, optim_conf, 1.0, "ev_battery_max_soc", logger)
+
     ev_load_indices: dict[str, int] = {}
     for i in range(num_chargers):
         name = str(ev_names[i]).strip()
         if not name:
             continue
 
-        def_load_cfg.append({"_source": "ev_auto", "name": name})
+        def_load_cfg.append(
+            {
+                "_source": "ev_auto",
+                "name": name,
+                "ev_battery": {
+                    "capacity_kwh": float(ev_battery_capacity[i]),
+                    "min_soc": float(ev_battery_min_soc[i]),
+                    "max_soc": float(ev_battery_max_soc[i]),
+                },
+            }
+        )
         optim_conf["nominal_power_of_deferrable_loads"].append(max(0.0, float(ev_max_3p[i])))
         optim_conf["minimum_power_of_deferrable_loads"].append(max(0.0, float(ev_min_1p[i])))
         optim_conf["operating_hours_of_each_deferrable_load"].append(0)

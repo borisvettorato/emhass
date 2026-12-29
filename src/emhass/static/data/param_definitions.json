@@ -2699,6 +2699,24 @@
       "Description": "Maximum charging power for 3-phase operation.",
       "input": "array.int",
       "default_value": 11000
+    },
+    "ev_battery_capacity_kwh": {
+      "friendly_name": "EV battery capacity (kWh)",
+      "Description": "Usable battery capacity of the EV, used by the scheduled-discharge virtual-battery dispatch (weather_curve_solver=minlp_scip only).",
+      "input": "array.float",
+      "default_value": 50.0
+    },
+    "ev_battery_min_soc": {
+      "friendly_name": "EV battery minimum state of charge",
+      "Description": "Minimum state of charge (0-1) the EV's scheduled-discharge virtual-battery dispatch must never go below.",
+      "input": "array.float",
+      "default_value": 0.1
+    },
+    "ev_battery_max_soc": {
+      "friendly_name": "EV battery maximum state of charge",
+      "Description": "Maximum state of charge (0-1) the EV's scheduled-discharge virtual-battery dispatch may charge up to.",
+      "input": "array.float",
+      "default_value": 1.0
     }
   }
 }

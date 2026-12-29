@@ -9230,25 +9230,27 @@ async def _publish_load_plans(ctx: PublishContext, opt_res_latest: pd.DataFrame)
         )
 
 
-def _translate_ev_power_to_mode(
-    power_w: float, min_1p: float, max_1p: float, min_3p: float, max_3p: float
-) -> tuple[str, str]:
-    """Heuristic translation from the optimizer's continuous EV charging
-    power to one of myenergi's 4 discrete charge modes + phase setting.
+def _translate_ev_power_to_mode(power_w: float, max_1p: float, max_3p: float) -> tuple[str, str]:
+    """Translate the optimizer's binary EV charging power - 0 W, or exactly
+    its configured ceiling, see optimization_minlp.py's k_ev branch - into
+    one of myenergi's discrete charge modes plus a phase setting.
 
-    This is an explicit approximation: the myenergi Zappi (and similar
-    EVSEs) has no continuous-power service, only discrete
-    Stopped/Eco/Eco+/Fast modes plus a 1/3-phase select, so any mapping from
-    a continuous MILP power output onto those modes is inherently lossy.
+    0 W is translated to "Eco", never "Stopped": the optimizer only ever
+    decides whether to force a price-driven grid charge ("Fast"), never
+    whether the car is actually connected. Eco (self-consuming any PV
+    surplus) is the right passive default either way - a harmless no-op
+    when the car is disconnected, and the desired behavior when it is
+    connected but there is no reason to force a grid-priced charge right
+    now (see memory/project_emhass_zappi_control_limits.md for why: Eco/
+    Eco+/Fast are the only real modes, and only Fast's power is both
+    grid-priced and roughly fixed - Eco's is exogenous, driven by real-time
+    solar, not something this optimizer can or should predict).
     """
-    if power_w < min_1p / 2:
-        return "stopped", "1_phase"
-    if power_w >= max_3p:
-        return "fast", "3_phase"
-    midpoint = (min_1p + max_1p) / 2
-    if power_w >= midpoint:
-        return "eco_plus", ("1_phase" if power_w <= max_1p else "3_phase")
-    return "eco", "1_phase"
+    if power_w < max_1p / 2:
+        return "eco", "1_phase"
+    if power_w <= max_1p * 1.05:
+        return "fast", "1_phase"
+    return "fast", "3_phase"
 
 
 def _ev_conf_value(optim_conf: dict, key: str, i: int, default: float) -> float:
@@ -9268,7 +9270,7 @@ def _ev_display_value(optim_conf: dict, key: str, i: int, default: str) -> str:
 
 async def _publish_ev_targets(ctx: PublishContext, opt_res_latest: pd.DataFrame) -> list[str]:
     """Publish each EV charger's target charge mode and phase, translated
-    from the optimizer's continuous power output via _translate_ev_power_to_mode.
+    from the optimizer's binary power output via _translate_ev_power_to_mode.
     EMHASS never calls the myenergi service directly; a companion HA
     automation reads these sensors and calls select.select_option.
     """
@@ -9278,12 +9280,10 @@ async def _publish_ev_targets(ctx: PublishContext, opt_res_latest: pd.DataFrame)
         return cols
     custom_mode = ctx.params["passed_data"].get("custom_ev_charge_mode_target_id", [])
     custom_phase = ctx.params["passed_data"].get("custom_ev_phase_target_id", [])
-    mode_default_labels = {"stopped": "Stopped", "fast": "Fast", "eco": "Eco", "eco_plus": "Eco+"}
+    mode_default_labels = {"fast": "Fast", "eco": "Eco"}
     mode_config_keys = {
-        "stopped": "ev_charge_mode_stopped_value",
         "fast": "ev_charge_mode_fast_value",
         "eco": "ev_charge_mode_eco_value",
-        "eco_plus": "ev_charge_mode_ecoplus_value",
     }
     phase_default_labels = {"1_phase": "1_phase", "3_phase": "3_phase"}
     phase_config_keys = {
@@ -9295,17 +9295,13 @@ async def _publish_ev_targets(ctx: PublishContext, opt_res_latest: pd.DataFrame)
         col_name = f"P_deferrable{k}"
         if col_name not in opt_res_latest.columns:
             continue
-        min_1p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_min_1_phase", i, 1380.0)
         max_1p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_max_1_phase", i, 3680.0)
-        min_3p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_min_3_phase", i, 4140.0)
         max_3p = _ev_conf_value(ctx.optim_conf, "ev_charge_power_max_3_phase", i, 11000.0)
 
         modes = []
         phases = []
         for power_w in opt_res_latest[col_name]:
-            mode, phase = _translate_ev_power_to_mode(
-                float(power_w), min_1p, max_1p, min_3p, max_3p
-            )
+            mode, phase = _translate_ev_power_to_mode(float(power_w), max_1p, max_3p)
             modes.append(
                 _ev_display_value(
                     ctx.optim_conf, mode_config_keys[mode], i, mode_default_labels[mode]

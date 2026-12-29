@@ -3168,9 +3168,12 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         )
         input_data_dict["params"]["passed_data"]["ev_load_indices"] = {"ID3": 0}
         idx = pd.date_range(end=pd.Timestamp.now(tz="Europe/Paris"), periods=4, freq="30min")
+        # The optimizer only ever dispatches the EV at exactly 0 W or exactly
+        # its configured ceiling (optimization_minlp.py's k_ev branch is
+        # binary-at-ceiling only) - no intermediate value is a real input here.
         mock_df = pd.DataFrame(
             {
-                "P_deferrable0": [0.0, 2000.0, 7000.0, 11000.0],
+                "P_deferrable0": [0.0, 0.0, 11000.0, 11000.0],
                 "P_PV": [0.0] * 4,
                 "P_Load": [0.0] * 4,
                 "P_grid": [0.0] * 4,
@@ -3190,7 +3193,10 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         # in place, so check the other rows there instead.
         self.assertIn("ev_charge_mode_target_ID3", result.columns)
         self.assertIn("ev_phase_target_ID3", result.columns)
-        self.assertEqual(result["ev_charge_mode_target_ID3"].iloc[0], "Stopped")
+        # 0 W translates to "Eco", never "Stopped": the optimizer only ever
+        # decides whether to force a price-driven Fast charge, never whether
+        # the car is actually connected (see _translate_ev_power_to_mode).
+        self.assertEqual(result["ev_charge_mode_target_ID3"].iloc[0], "Eco")
         self.assertEqual(mock_df["ev_charge_mode_target_ID3"].iloc[3], "Fast")
         self.assertEqual(mock_df["ev_phase_target_ID3"].iloc[3], "3")
         call_args_list = input_data_dict["rh"].post_data.call_args_list

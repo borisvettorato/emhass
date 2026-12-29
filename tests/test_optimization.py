@@ -21082,6 +21082,110 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_ev_battery_binary_fast_only(self):
+        """The ev_battery charging power must be binary-at-ceiling only - every
+        step is exactly 0 W or exactly the configured ceiling (``power_ub``),
+        never a value in between. A real EVSE (e.g. a myenergi Zappi) has no
+        continuous-power service; its only deliberate grid-charge mode
+        ("Fast") runs at a fixed near-ceiling rate, so a continuous dispatch
+        value the optimizer picked freely between a floor and a ceiling would
+        not correspond to anything commandable on the real charger."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)
+        min_power, power_ub = 1380.0, 11000.0
+        capacity_kwh, min_soc, soc_init = 50.0, 0.1, 0.2
+        discharge_step, discharge_kwh = 30, 15.0
+        self._ev_battery_base_conf(n, power_ub, min_power, capacity_kwh, min_soc, soc_init)
+        self.optim_conf["ev_battery_scheduled_discharge_steps"] = [[discharge_step]]
+        self.optim_conf["ev_battery_scheduled_discharge_kwh"] = [[discharge_kwh]]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.30
+        # A varied, non-flat price signal so the solver has a real reason to
+        # pick different on/off steps rather than one trivially-easy shape.
+        unit_load_cost[5:10] = 0.05
+        unit_load_cost[15:20] = 0.12
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        p_ev = res["P_deferrable1"].to_numpy(dtype=float)
+        for t, power in enumerate(p_ev):
+            self.assertTrue(
+                abs(power) < 1.0 or abs(power - power_ub) < 1.0,
+                f"step {t}: power={power!r} is neither ~0 nor ~power_ub={power_ub!r}",
+            )
+        # The charger must actually turn on somewhere (not a vacuously-true
+        # all-zero trace) to make the binary check meaningful.
+        self.assertTrue(np.any(p_ev > power_ub / 2))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
+    async def test_weather_curve_minlp_scip_phase_balance_blocks_single_phase_overload(self):
+        """optimization_minlp.py's own per-phase power cap (new - mirrors
+        optimization.py's _add_phase_balance_constraints for this module's
+        scope) must actually bind: an EV charger wired to a single phase
+        (load_phase="L1") whose full Fast-charge ceiling alone exceeds that
+        phase's maximum_power_from_grid_per_phase must never be able to
+        charge at all - charging at its fixed ceiling on one phase would
+        blow that phase's cap regardless of what else is happening, so a
+        real energy requirement (a SOC floor) that can only be met by
+        charging makes the problem genuinely infeasible. The same charger
+        wired across all three phases (load_phase="L1+L2+L3", the real
+        household's actual 3-phase Zappi wiring) splits its ceiling evenly
+        across phases - each phase's share then fits under the same cap,
+        so the identical floor requirement is satisfiable."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)
+        min_power, power_ub = 1380.0, 11000.0
+        capacity_kwh, min_soc, soc_init = 50.0, 0.1, 0.1  # starts right at the floor, no slack
+        floor_step, floor_fraction = 20, 0.6  # needs +25 kWh the EV can only get by charging
+
+        def run(load_phase_tag: str) -> str:
+            self._ev_battery_base_conf(n, power_ub, min_power, capacity_kwh, min_soc, soc_init)
+            self.optim_conf["ev_battery_scheduled_discharge_steps"] = [[]]
+            self.optim_conf["ev_battery_scheduled_discharge_kwh"] = [[]]
+            self.optim_conf["ev_battery_soc_floor_steps"] = [[floor_step]]
+            self.optim_conf["ev_battery_soc_floor_fractions"] = [[floor_fraction]]
+            self.optim_conf["load_phase"] = ["", load_phase_tag]
+            self.plant_conf["number_of_phases"] = 3
+            self.plant_conf["maximum_power_from_grid_per_phase"] = 4000.0
+            self.plant_conf["maximum_power_to_grid_per_phase"] = 4000.0
+            opt = self.create_optimization()
+            df = self.prepare_forecast_data()
+            df = df.copy()
+            df["outdoor_temperature_forecast"] = outdoor_temps
+            unit_load_cost = np.full(n, 0.30)
+            unit_prod_price = np.full(n, 0.05)
+            res = opt.perform_optimization(
+                df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+            )
+            return opt.optim_status, res["P_deferrable1"].to_numpy(dtype=float)
+
+        status_single, p_ev_single = run("L1")
+        status_tri, p_ev_tri = run("L1+L2+L3")
+
+        self.assertEqual(status_single, "Infeasible")
+        self.assertTrue(np.all(p_ev_single == 0.0))
+
+        self.assertIn(status_tri, ("Optimal", "Optimal (Incumbent)"))
+        dt_h = float(self.retrieve_hass_conf["optimization_time_step"].seconds / 3600)
+        capacity_wh = capacity_kwh * 1000.0
+        soc_wh = soc_init * capacity_wh
+        for t in range(floor_step + 1):
+            soc_wh += p_ev_tri[t] * dt_h
+        self.assertGreaterEqual(soc_wh, floor_fraction * capacity_wh - 1.0)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_soc_init_passthrough(self):
         """perform_optimization's soc_init kwarg (the real MILP path's live-SOC
         passthrough) must reach perform_minlp_optimization too, not only the

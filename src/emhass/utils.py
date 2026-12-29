@@ -716,6 +716,38 @@ def pad_temperature_array(values: list, n: int, default: float) -> list[float]:
     return arr
 
 
+def resolve_phase_tag(tag: str, phase_labels: list[str]) -> list[str] | None:
+    """Parse a load_phase/battery_phase tag into the list of phase labels
+    it refers to (standalone equivalent of optimization.py's own private
+    helper of the same purpose, for callers outside that class - e.g.
+    optimization_minlp.py - mirroring pad_temperature_array's own reason
+    for living here instead).
+
+    A tag is either empty ("", unassigned - excluded from every phase's
+    sum), a single label ("L1"), or any "+"-joined combination of 2 or
+    more labels ("L1+L2", "L1+L2+L3", any order) for a device that is
+    itself wired across more than one phase - a genuinely multi-phase
+    heat pump compressor, boiler element, battery inverter, or a fixed
+    multi-phase-only EV charger with no single-phase fallback. Power is
+    assumed evenly split across whichever phases are named (the standard
+    assumption for a symmetric multi-phase load, the same reasoning
+    already used for PV's even-split fallback).
+
+    Returns None for "" (unassigned) or when the tag is malformed or
+    names any phase that isn't currently active (see phase_labels) - the
+    caller should treat None as "exclude entirely" and log once for the
+    latter case: a stale/typo'd tag should degrade coverage visibly,
+    never silently misattribute power to the wrong phase count.
+    """
+    tag = tag.strip()
+    if not tag:
+        return None
+    labels = [p.strip() for p in tag.split("+") if p.strip()]
+    if not labels or any(p not in phase_labels for p in labels):
+        return None
+    return labels
+
+
 def cop_from_tank_temperature(
     tank_temperature: Sequence[float] | np.ndarray,
     carnot_efficiency: float,

@@ -471,35 +471,6 @@ def _coordinated_config_problem(optim_conf: dict) -> str | None:
     return None
 
 
-def _resolve_phase_tag(tag: str, phase_labels: list[str]) -> list[str] | None:
-    """Parse a load_phase/battery_phase tag (see _add_phase_balance_constraints)
-    into the list of phase labels it refers to.
-
-    A tag is either empty ("", unassigned - excluded from every phase's
-    sum), a single label ("L1"), or any "+"-joined combination of 2 or
-    more labels ("L1+L2", "L1+L2+L3", any order) for a device that is
-    itself wired across more than one phase - a genuinely multi-phase
-    heat pump compressor, boiler element, battery inverter, or a fixed
-    multi-phase-only EV charger with no single-phase fallback. Power is
-    assumed evenly split across whichever phases are named (the standard
-    assumption for a symmetric multi-phase load, the same reasoning
-    already used for PV's even-split fallback).
-
-    Returns None for "" (unassigned) or when the tag is malformed or
-    names any phase that isn't currently active (see phase_labels) - the
-    caller should treat None as "exclude entirely" and log once for the
-    latter case: a stale/typo'd tag should degrade coverage visibly,
-    never silently misattribute power to the wrong phase count.
-    """
-    tag = tag.strip()
-    if not tag:
-        return None
-    labels = [p.strip() for p in tag.split("+") if p.strip()]
-    if not labels or any(p not in phase_labels for p in labels):
-        return None
-    return labels
-
-
 def _linearize_relu(
     constraints: list, expr, lower_bound: float, upper_bound: float, name: str
 ) -> tuple[cp.Variable, cp.Variable]:
@@ -6384,7 +6355,7 @@ class Optimization:
         load/battery left unassigned (phase "") simply never appears in
         any phase's sum, the safe direction of incompleteness.
 
-        A load/battery phase tag is parsed by _resolve_phase_tag - a
+        A load/battery phase tag is parsed by utils.resolve_phase_tag - a
         single phase ("L1"), any "+"-joined combination ("L1+L2",
         "L1+L2+L3") for a device wired across more than one phase (power
         assumed evenly split across the named phases), or "" (excluded
@@ -6431,7 +6402,7 @@ class Optimization:
         # iteration): each entry is (weight, index) - weight=1.0 for a
         # device pinned to exactly one phase, weight=1/len(labels) for a
         # "+"-combination device that contributes to each named phase's
-        # sum (see _resolve_phase_tag).
+        # sum (see utils.resolve_phase_tag).
         load_terms_by_phase: dict[str, list[tuple[float, int]]] = {lbl: [] for lbl in self.phase_labels}
         for k in range(min(num_def_loads, len(p_deferrable))):
             if k < len(is_electric) and not bool(is_electric[k]):
@@ -6439,7 +6410,7 @@ class Optimization:
             raw_tag = str(load_phase[k]).strip() if k < len(load_phase) else ""
             if not raw_tag:
                 continue
-            resolved = _resolve_phase_tag(raw_tag, self.phase_labels)
+            resolved = utils.resolve_phase_tag(raw_tag, self.phase_labels)
             if resolved is None:
                 unknown_load_labels.add(raw_tag)
                 continue
@@ -6452,7 +6423,7 @@ class Optimization:
             raw_tag = str(battery_phase[b]).strip() if b < len(battery_phase) else ""
             if not raw_tag:
                 continue
-            resolved = _resolve_phase_tag(raw_tag, self.phase_labels)
+            resolved = utils.resolve_phase_tag(raw_tag, self.phase_labels)
             if resolved is None:
                 unknown_batt_labels.add(raw_tag)
                 continue

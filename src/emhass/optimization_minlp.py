@@ -32,19 +32,25 @@ accepts the same ``soc_init`` live-SOC passthrough the real MILP path's
 ``perform_optimization`` does; ``battery_target_state_of_charge`` is only the
 fallback when the caller passes no live reading (``soc_init=None``).
 
-Deferrable loads other than the room match the real MILP's own
-``param_target_energy`` semantics: a total-energy requirement with no
-sequencing, freely splittable across the horizon unless
-``def_minimum_on_time`` says otherwise (see the load-building loop below for
-the exact rule, including the one deliberate narrowing - a ``program_based``
-load always gets a single contiguous block, stricter than the MILP's own
-default for that case). A freely-splittable load with a nonzero
-``minimum_power_of_deferrable_loads`` entry (e.g. an EV charger's real
-single-phase floor) dispatches at a continuously-chosen power between that
-floor and its nominal ceiling on every on-step, mirroring the real MILP's own
-``min_power_of_deferrable_loads`` bound - a load with no minimum power
-(the common case, e.g. Vaatwasser/washing_machine) still gets the simpler
-binary-at-ceiling treatment. A load's ``nominal_power_of_deferrable_loads`` entry
+Deferrable loads other than the room and the EV charger (see the ``k_ev``
+branch below) match the real MILP's own ``param_target_energy`` semantics: a
+total-energy requirement with no sequencing, freely splittable across the
+horizon unless ``def_minimum_on_time`` says otherwise (see the load-building
+loop below for the exact rule, including the one deliberate narrowing - a
+``program_based`` load always gets a single contiguous block, stricter than
+the MILP's own default for that case). A freely-splittable load with a
+nonzero ``minimum_power_of_deferrable_loads`` entry dispatches at a
+continuously-chosen power between that floor and its nominal ceiling on
+every on-step, mirroring the real MILP's own ``min_power_of_deferrable_loads``
+bound - a load with no minimum power (the common case, e.g.
+Vaatwasser/washing_machine) still gets the simpler binary-at-ceiling
+treatment. The EV charger is binary-at-ceiling only, regardless of any
+configured minimum power: a real EVSE (e.g. a myenergi Zappi) has no
+continuous-power service, only a small set of discrete charge modes, of
+which only "Fast" is a deliberate, price-driven grid charge - and that mode
+charges at a fixed, near-ceiling rate (confirmed against real household
+PWM/current data), not a continuously commandable wattage. A load's
+``nominal_power_of_deferrable_loads`` entry
 may also be a list - the real MILP's own "sequence load" representation (a
 genuine recorded power-over-time profile, e.g. from ``load_programs``) -
 mirrored here exactly as a single contiguous placement of that profile,
@@ -370,6 +376,142 @@ def _log_scip_time_breakdown(m, logger: logging.Logger) -> None:
         )
     except Exception:  # pragma: no cover - diagnostics only, never fatal
         logger.debug("minlp_scip: time breakdown unavailable", exc_info=True)
+
+
+def _add_phase_balance_constraints(
+    m,
+    optim_conf: dict,
+    plant_conf: dict,
+    data_opt: pd.DataFrame,
+    p_def_var: dict[int, list],
+    elec_hp: list,
+    k_room: int,
+    p_sto_pos: list | None,
+    p_sto_neg: list | None,
+    n: int,
+    logger: logging.Logger,
+) -> None:
+    """Cap the combined power any single electrical phase (L1/L2/L3) draws
+    from - or injects into - the grid, when plant_conf["number_of_phases"]
+    is 2 or 3. A no-op (nothing added) otherwise, leaving every
+    single-phase deployment byte-identical - mirrors
+    optimization.py's own ``_add_phase_balance_constraints`` for this
+    module's scope (room/EV/other deferrable loads, battery), including its
+    tagging convention (``load_phase``/``battery_phase``, parsed by
+    ``utils.resolve_phase_tag``) and its per-phase load/PV forecast columns
+    (``p_load_phase_{L}``/``p_pv_phase_{L}``, optional - missing degrades to
+    0, the safe direction of incompleteness). Unlike that method, a load or
+    battery left unassigned (phase "") is simply excluded from every
+    phase's sum here too - not a reason to add it to every phase, which
+    would double-count it against the whole-house balance already enforced
+    separately.
+    """
+    n_phases = int(plant_conf.get("number_of_phases", 1) or 1)
+    if n_phases <= 1:
+        return
+    phase_labels = [f"L{i + 1}" for i in range(n_phases)]
+
+    num_def_loads = int(optim_conf.get("number_of_deferrable_loads", 0) or 0)
+    load_phase = optim_conf.get("load_phase", []) or []
+    is_electric = optim_conf.get("is_electric_load", [True] * num_def_loads)
+    battery_phase_raw = plant_conf.get("battery_phase", "")
+    battery_phase = battery_phase_raw if isinstance(battery_phase_raw, list) else [battery_phase_raw]
+
+    def _phase_limit_scalar(raw, i: int) -> float:
+        if isinstance(raw, list):
+            if len(raw) == n_phases:
+                return float(raw[i])
+            return float(raw[0]) if raw else 4000.0
+        return float(raw) if raw is not None else 4000.0
+
+    unknown_load_labels: set[str] = set()
+    unknown_batt_labels: set[str] = set()
+
+    # Pre-classify every load/battery once: each entry is (weight, key) -
+    # weight=1.0 for a device pinned to exactly one phase, weight=1/len(labels)
+    # for a "+"-combination device wired across more than one. The room's
+    # own elec_hp is tagged via the same load_phase[k_room] entry as every
+    # other load (see utils._append_generic_vectors's phase kwarg), but
+    # isn't itself a member of p_def_var in this module - key "room" picks
+    # elec_hp instead of p_def_var[k] below.
+    load_terms_by_phase: dict[str, list[tuple[float, int | str]]] = {lbl: [] for lbl in phase_labels}
+    for k in range(num_def_loads):
+        if k != k_room and k not in p_def_var:
+            continue
+        if k < len(is_electric) and not bool(is_electric[k]):
+            continue
+        raw_tag = str(load_phase[k]).strip() if k < len(load_phase) else ""
+        if not raw_tag:
+            continue
+        resolved = utils.resolve_phase_tag(raw_tag, phase_labels)
+        if resolved is None:
+            unknown_load_labels.add(raw_tag)
+            continue
+        weight = 1.0 / len(resolved)
+        key = "room" if k == k_room else k
+        for lbl in resolved:
+            load_terms_by_phase[lbl].append((weight, key))
+
+    batt_terms_by_phase: dict[str, list[float]] = {lbl: [] for lbl in phase_labels}
+    if p_sto_pos is not None:
+        raw_tag = str(battery_phase[0]).strip() if battery_phase else ""
+        if raw_tag:
+            resolved = utils.resolve_phase_tag(raw_tag, phase_labels)
+            if resolved is None:
+                unknown_batt_labels.add(raw_tag)
+            else:
+                weight = 1.0 / len(resolved)
+                for lbl in resolved:
+                    batt_terms_by_phase[lbl].append(weight)
+
+    for i, label in enumerate(phase_labels):
+        load_col = f"p_load_phase_{label}"
+        pv_col = f"p_pv_phase_{label}"
+        p_load_phase = (
+            data_opt[load_col].to_numpy(dtype=float) if load_col in data_opt.columns else np.zeros(n)
+        )
+        p_pv_phase = (
+            data_opt[pv_col].to_numpy(dtype=float) if pv_col in data_opt.columns else np.zeros(n)
+        )
+        max_import = _phase_limit_scalar(plant_conf.get("maximum_power_from_grid_per_phase", 4000), i)
+        max_export = _phase_limit_scalar(plant_conf.get("maximum_power_to_grid_per_phase", 4000), i)
+        load_terms = load_terms_by_phase[label]
+        batt_terms = batt_terms_by_phase[label]
+        if not load_terms and not batt_terms:
+            # Nothing tagged to this phase contributes a solver variable -
+            # g_phase would be a bare Python float, which pyscipopt's
+            # addCons rejects (it needs a genuine expression). The
+            # forecast-only load/PV split isn't itself something this
+            # module's solver can act on without at least one tagged
+            # device, so there is nothing to constrain here.
+            continue
+        for t in range(n):
+            g_phase = float(p_load_phase[t]) - float(p_pv_phase[t])
+            for weight, key in load_terms:
+                g_phase = g_phase + weight * (elec_hp[t] if key == "room" else p_def_var[key][t])
+            for weight in batt_terms:
+                g_phase = g_phase - weight * (p_sto_pos[t] + p_sto_neg[t])
+            m.addCons(g_phase <= max_import, name=f"phase_import_{label}_{t}")
+            m.addCons(g_phase >= -max_export, name=f"phase_export_{label}_{t}")
+
+    if unknown_load_labels:
+        logger.warning(
+            "load_phase contains phase label(s) %s not in the active phase set "
+            "%s (number_of_phases=%d) - those loads are excluded from the "
+            "per-phase power cap.",
+            sorted(unknown_load_labels),
+            phase_labels,
+            n_phases,
+        )
+    if unknown_batt_labels:
+        logger.warning(
+            "battery_phase contains phase label(s) %s not in the active phase "
+            "set %s (number_of_phases=%d) - the battery is excluded from "
+            "the per-phase power cap.",
+            sorted(unknown_batt_labels),
+            phase_labels,
+            n_phases,
+        )
 
 
 def perform_minlp_optimization(
@@ -723,8 +865,11 @@ def perform_minlp_optimization(
             # since _append_ev_deferrable_loads builds the nested dict once
             # at config-build time, before any per-request override exists.
             ev_cfg = optim_conf["def_load_config"][j]["ev_battery"]
+            # Binary-at-ceiling only (see the module docstring): a real EVSE's
+            # only deliberate, price-driven grid-charge mode ("Fast") runs at
+            # a fixed near-ceiling rate, not a continuously commandable
+            # wattage - minimum_power_of_deferrable_loads is not read here.
             power_ub = float(nominal_powers[j] or 0.0)
-            min_power = float(min_powers[j] or 0.0) if j < len(min_powers) else 0.0
             capacity_wh = float(ev_cfg.get("capacity_kwh", 0.0) or 0.0) * 1000.0
             soc_min = float(ev_cfg.get("min_soc", 0.0) or 0.0)
             soc_max = float(ev_cfg.get("max_soc", 1.0) or 1.0)
@@ -770,8 +915,12 @@ def perform_minlp_optimization(
                 if unavailable:
                     m.addCons(p_def_var[j][t] == 0.0)
                 else:
-                    m.addCons(p_def_var[j][t] >= min_power * on_bin[t])
-                    m.addCons(p_def_var[j][t] <= power_ub * on_bin[t])
+                    # "Fast" on, at its fixed ceiling rate, or off (the
+                    # background default - Eco/Eco+ self-consuming PV, 0 W
+                    # from the grid's perspective and outside this model's
+                    # control). No continuous range in between - see the
+                    # module docstring.
+                    m.addCons(p_def_var[j][t] == power_ub * on_bin[t])
                 step_lb = max(min_energy_ev, floor_at[t]) if t in floor_at else min_energy_ev
                 soc_t = m.addVar(lb=step_lb, ub=max_energy_ev, name=f"ev_soc_{j}_{t}")
                 m.addCons(soc_t == soc_prev_ev + p_def_var[j][t] * dt_h - discharge_at.get(t, 0.0))
@@ -923,6 +1072,10 @@ def perform_minlp_optimization(
             float(p_pv[t]) - float(p_load[t]) - def_sum_t - elec_hp[t] + batt_t + p_grid_neg[t] + p_grid_pos[t] == 0,
             name=f"balance_{t}",
         )
+
+    _add_phase_balance_constraints(
+        m, optim_conf, plant_conf, data_opt, p_def_var, elec_hp, k_room, p_sto_pos, p_sto_neg, n, logger
+    )
 
     true_cost = quicksum(
         (float(unit_load_cost[t]) * p_grid_pos[t] + float(unit_prod_price[t]) * p_grid_neg[t])

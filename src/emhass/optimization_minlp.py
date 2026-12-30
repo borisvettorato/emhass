@@ -731,11 +731,39 @@ def perform_minlp_optimization(
     heat_on = [m.addVar(vtype="B", name=f"heat_on_{t}") for t in range(n)]
     inv_cop = [m.addVar(lb=_MIN_INV_COP, ub=_MAX_INV_COP, name=f"inv_cop_{t}") for t in range(n)]
     # Pins inv_cop[t] to exactly max(_MIN_INV_COP, carnot_floor(t)) - see the
-    # cop_{t}/cop_box_{t}/cop_carnot_{t} constraints below. cop_box_bin[t]=1
-    # means the COP-8 box floor is the binding one (mild outdoor temps);
-    # =0 means the Carnot floor is. t=0 is unused (elec_hp[0]==0 below makes
-    # inv_cop[0] itself irrelevant) but kept for index-uniformity with inv_cop.
-    cop_box_bin = [m.addVar(vtype="B", name=f"cop_box_bin_{t}") for t in range(n)]
+    # cop_{t}/cop_box_tie_{t}/cop_carnot_tie_{t} constraints below. Most
+    # steps have a KNOWN regime - out_k (forecast, fixed) and supply_k's own
+    # achievable range alone already decide which floor binds, before the
+    # solver picks anything - and need no binary at all; only genuinely
+    # ambiguous steps (where that achievable range straddles the COP-8 box
+    # floor) get the disjunctive big-M tie, in cop_box_bin below (built
+    # lazily, only for those steps). Correctness is unchanged (same pinned
+    # value either way); what changes is the number of binaries the solver
+    # has to branch on, which is what made this fix expensive to solve on
+    # real data (see memory/project_emhass_nuc_oom_milp_minlp.md and this
+    # room's own 180s timeouts right after this fix first shipped).
+    #
+    # carnot_floor(supply_k) is monotonically increasing in supply_k (more
+    # algebra than physics: d/ds[(s-o)/(c*s)] = o/(c*s^2) > 0 for o,c,s > 0),
+    # so its minimum/maximum over this step's own achievable supply_k range
+    # occur exactly at that range's own endpoints.
+    supply_k_lo = min_supply + 273.15
+    # supply_actual[t]'s true ceiling: curve_anchor[t] itself when there is
+    # no lag (supply_actual IS supply_temp then, already bounded by it); with
+    # supply_tau_h set, supply_actual[t] is a convex combination of
+    # supply_actual[t-1] and supply_temp[t] (see the EMA constraint above),
+    # so by induction from supply_actual[0] == supply_temp[0] it can never
+    # exceed the running max of curve_anchor up to t either - tighter than
+    # the generic max_supply bound, and still exactly valid either way.
+    supply_k_hi_arr = (
+        np.maximum.accumulate(curve_anchor) if supply_tau_h is not None else curve_anchor
+    ) + 273.15
+    out_k_arr = np.asarray(outdoor, dtype=float) + 273.15
+    floor_at_lo = (supply_k_lo - out_k_arr) / (carnot_eff * supply_k_lo)
+    floor_at_hi = (supply_k_hi_arr - out_k_arr) / (carnot_eff * supply_k_hi_arr)
+    cop_regime_carnot_always = floor_at_lo >= _MIN_INV_COP
+    cop_regime_box_always = floor_at_hi <= _MIN_INV_COP
+    cop_box_bin: dict[int, object] = {}
     # nominal_power_hp (validated > 0 above) is the real configured heat pump
     # rating - a 2x margin above it (for defrost/COP-sensitivity transients)
     # is still far tighter than the generic _ELEC_HP_UB_W=20000 for any real
@@ -778,34 +806,40 @@ def perform_minlp_optimization(
     for t in range(1, n):
         out_c = float(outdoor[t])
         out_k, supply_k = out_c + 273.15, supply_actual[t] + 273.15
-        # "Cannot beat Carnot" - an inequality, not equality, since the ideal
-        # Carnot inv_cop can fall below the 1/8 (COP<=8) box floor at mild
-        # outdoor temps (see memory/project_emhass_nuc_oom_milp_minlp.md).
-        m.addCons(inv_cop[t] * (carnot_eff * supply_k) >= (supply_k - out_k), name=f"cop_{t}")
-        # The line above only pins a LOWER bound - nothing previously stopped
-        # inv_cop[t] from floating arbitrarily above it, burning extra
-        # electricity for the same heat_rate_total (elec_hp[t] = heat_rate_total
-        # * inv_cop[t]) with zero benefit anywhere in the model. Confirmed as a
-        # real exploit on live data: inv_cop sitting at 0.73 when the Carnot
-        # floor at that exact outdoor/supply pair was 0.158 - same exact
-        # failure MODE the h/relu_bin exact-max tie above already exists to
-        # prevent, just never applied here. Pin inv_cop[t] == max(_MIN_INV_COP,
-        # carnot_floor) exactly via the same disjunctive big-M pattern:
-        # cop_box_bin[t]=1 selects the box floor (only ever feasible when the
-        # Carnot floor is actually below _MIN_INV_COP - mild outdoor temps),
-        # =0 selects the Carnot floor (only feasible when it is >= _MIN_INV_COP
-        # - the current, colder case). Exactly one of the two is feasible at
-        # any (out_k, supply_k) pair, enforced by the line above interacting
-        # with whichever of the two constraints below is tight.
-        cop_big_m = _MAX_INV_COP * carnot_eff * (max_supply + 273.15) + abs(min_supply - out_c)
-        m.addCons(
-            inv_cop[t] * (carnot_eff * supply_k) <= (supply_k - out_k) + cop_big_m * cop_box_bin[t],
-            name=f"cop_carnot_tie_{t}",
-        )
-        m.addCons(
-            inv_cop[t] <= _MIN_INV_COP + (_MAX_INV_COP - _MIN_INV_COP) * (1 - cop_box_bin[t]),
-            name=f"cop_box_tie_{t}",
-        )
+        if cop_regime_carnot_always[t]:
+            # The Carnot floor alone decides it for every supply_k this step
+            # could ever pick - a plain equality, no binary needed. (Cost
+            # pressure alone would already converge here at the TRUE
+            # optimum, since inv_cop only ever costs money - but pinning it
+            # directly removes the dependence on the solver actually
+            # reaching that optimum, which is what the gap-tolerance finding
+            # this fix followed from showed cannot be relied on.)
+            m.addCons(inv_cop[t] * (carnot_eff * supply_k) == (supply_k - out_k), name=f"cop_{t}")
+        elif cop_regime_box_always[t]:
+            # Mirror image: even the best achievable Carnot floor this step
+            # cannot beat the COP-8 box floor, so the box floor always
+            # binds. Also a plain equality, no binary.
+            m.addCons(inv_cop[t] == _MIN_INV_COP, name=f"cop_{t}")
+        else:
+            # Genuinely ambiguous: which floor binds depends on what
+            # supply_k the solver ends up picking this step. Same
+            # disjunctive big-M tie as the two cases above collapse to when
+            # unambiguous - cop_box_bin[t]=1 selects the box floor, =0
+            # selects the Carnot floor, exactly one feasible at any
+            # (out_k, supply_k) pair, enforced by the line below interacting
+            # with whichever of the two constraints after it is tight.
+            m.addCons(inv_cop[t] * (carnot_eff * supply_k) >= (supply_k - out_k), name=f"cop_{t}")
+            box_bin = m.addVar(vtype="B", name=f"cop_box_bin_{t}")
+            cop_box_bin[t] = box_bin
+            cop_big_m = _MAX_INV_COP * carnot_eff * (max_supply + 273.15) + abs(min_supply - out_c)
+            m.addCons(
+                inv_cop[t] * (carnot_eff * supply_k) <= (supply_k - out_k) + cop_big_m * box_bin,
+                name=f"cop_carnot_tie_{t}",
+            )
+            m.addCons(
+                inv_cop[t] <= _MIN_INV_COP + (_MAX_INV_COP - _MIN_INV_COP) * (1 - box_bin),
+                name=f"cop_box_tie_{t}",
+            )
 
         delta_supply = supply_actual[t] - T_air[t - 1]
         h = m.addVar(lb=0.0, ub=big_m_delta_supply, name=f"h_{t}")

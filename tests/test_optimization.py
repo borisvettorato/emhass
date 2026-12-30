@@ -21355,6 +21355,96 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_cop_pinned_across_all_regimes(self):
+        """The previous test only ever exercises the "Carnot floor always
+        wins" regime (constant cold outdoor). optimization_minlp.py now
+        classifies each step as carnot_always/box_always/ambiguous - only
+        the ambiguous case still needs the per-step disjunctive binary - so
+        this sweeps outdoor temperature from cold to mild (with a heating
+        curve wide enough that the achievable supply range genuinely
+        straddles the COP-8 box floor partway through) to hit all three
+        regimes in a single solve, and checks the SAME black-box invariant
+        as the previous test (inv_cop[t] == max(1/8, carnot_floor(t))) at
+        every step regardless of which internal code path produced it."""
+        n = 48
+        outdoor_temps = np.linspace(-5.0, 25.0, n)  # sweeps cold -> mild across the horizon
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        carnot_eff = 0.45
+        rc_params.update({"carnot_efficiency": carnot_eff, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        # Wider offset/max_supply than the previous test's curve, specifically
+        # so the achievable supply range (curve_anchor(outdoor) down to
+        # min_supply) hasn't yet collapsed to a single point by the time
+        # outdoor crosses the "Carnot floor alone decides it" threshold -
+        # that gap between the two thresholds is exactly the ambiguous zone.
+        heating_curve = {"slope": -1.0, "offset": 45.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [15.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["load_type"] = [""]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = np.full(n, 0.30)
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        inv_cop = res["inv_cop_heater0"].to_numpy(dtype=float)
+        supply_target = res["supply_temp_target_heater0"].to_numpy(dtype=float)
+        out_k = outdoor_temps + 273.15
+        supply_k = supply_target + 273.15
+        carnot_floor = (supply_k - out_k) / (carnot_eff * supply_k)
+        expected = np.maximum(1.0 / 8.0, carnot_floor)
+        np.testing.assert_allclose(inv_cop[1:], expected[1:], atol=0.01)
+        # Confirm the sweep actually reached the mild end (box floor binding,
+        # inv_cop at its own box floor) - otherwise this test would silently
+        # degrade into a second copy of the all-cold test above.
+        self.assertTrue(np.any(np.isclose(inv_cop[1:], 1.0 / 8.0, atol=0.01)))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_soc_init_passthrough(self):
         """perform_optimization's soc_init kwarg (the real MILP path's live-SOC
         passthrough) must reach perform_minlp_optimization too, not only the

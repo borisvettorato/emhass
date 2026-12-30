@@ -1545,6 +1545,20 @@
       "default_value": 0.95,
       "unit": "fraction"
     },
+    "battery_discharge_fixed_loss_w": {
+      "friendly_name": "Battery discharge fixed loss (W)",
+      "Description": "Only used by the experimental minlp_scip weather_curve_solver (single-battery only there; ignored by the real MILP path). A fixed internal (battery-side) power overhead incurred whenever the battery is discharging, on top of the flat battery_discharge_efficiency ratio. With this at 0 (the default), battery_discharge_efficiency keeps meaning today's flat efficiency and behaviour is unchanged. Set to a nonzero value and battery_discharge_efficiency instead becomes the marginal (high-power, asymptotic) one-way efficiency: the realised efficiency at discharge power P works out to P / (P / battery_discharge_efficiency + battery_discharge_fixed_loss_w), i.e. lower at low discharge power and approaching battery_discharge_efficiency as power rises - a cheap approximation of a real inverter/BMS efficiency curve, calibrated from two measured (power, efficiency) points rather than a full curve.",
+      "input": "array.float",
+      "default_value": 0.0,
+      "unit": "W"
+    },
+    "battery_charge_fixed_loss_w": {
+      "friendly_name": "Battery charge fixed loss (W)",
+      "Description": "Only used by the experimental minlp_scip weather_curve_solver (single-battery only there; ignored by the real MILP path). Same mechanism as battery_discharge_fixed_loss_w, for charging: a fixed internal power overhead whenever the battery is charging, on top of the flat battery_charge_efficiency ratio. 0 (the default) keeps today's flat-efficiency behaviour unchanged.",
+      "input": "array.float",
+      "default_value": 0.0,
+      "unit": "W"
+    },
     "battery_nominal_energy_capacity": {
       "friendly_name": "Battery total capacity",
       "Description": "The total capacity of the battery stack in Wh. With number_of_batteries > 1, accepts a scalar between 0 and 1 (broadcast to every battery) or a list of exactly number_of_batteries entries.",

@@ -20737,6 +20737,133 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_battery_power_dependent_fixed_loss(self):
+        """battery_discharge_fixed_loss_w/battery_charge_fixed_loss_w (new,
+        opt-in, defaulting to 0.0 = today's flat-efficiency behaviour
+        unchanged): with grid import/export both capped at 0, a forced load
+        in the first half of the horizon can only be met by discharging the
+        battery, and a forced PV surplus in the second half can only be
+        absorbed by charging it - pinning the exact AC-side power in each
+        direction regardless of cost, so the resulting SOC trajectory is
+        fully determined and can be checked in closed form against
+        power_flow = p_sto_pos/eff_dis + loss_dis_w (discharging) resp.
+        p_sto_neg*eff_chg + loss_chg_w (charging), exactly as implemented in
+        optimization_minlp.py's battery block."""
+        n = 48  # matches prepare_forecast_data's fixed-length fixture
+        outdoor_temps = np.full(n, 19.0)  # mild - keeps the room's own heat_on out of this test
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 25.0, "max_supply": 55.0}
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [17.0] * (n - 1),
+            "max_temperatures": [None] + [24.0] * (n - 1),
+            "sense": "heat",
+        }
+        window = 4  # steps forced in each direction; the rest of the 48-step
+        # horizon is left idle (p_load == p_pv == 0) since the battery's SOC
+        # bounds can't absorb 24h of forced discharge/charge at these powers
+        p_dis = 300.0  # W, forced discharge power (first `window` steps)
+        p_chg = 250.0  # W, forced PV surplus / charge power (next `window` steps)
+        loss_dis_w = 60.0
+        loss_chg_w = 40.0
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 1
+        self.plant_conf["number_of_inverters"] = 1
+        self.plant_conf["inverter_is_hybrid"] = False
+        self.plant_conf["battery_nominal_energy_capacity"] = 2000.0
+        self.plant_conf["battery_discharge_power_max"] = 1000.0
+        self.plant_conf["battery_charge_power_max"] = 1000.0
+        self.plant_conf["battery_discharge_efficiency"] = 0.95
+        self.plant_conf["battery_charge_efficiency"] = 0.95
+        self.plant_conf["battery_discharge_fixed_loss_w"] = loss_dis_w
+        self.plant_conf["battery_charge_fixed_loss_w"] = loss_chg_w
+        self.plant_conf["battery_minimum_state_of_charge"] = 0.1
+        self.plant_conf["battery_maximum_state_of_charge"] = 0.9
+        self.plant_conf["battery_target_state_of_charge"] = 0.8
+        self.plant_conf["battery_self_discharge_power"] = 0.0
+        self.plant_conf["battery_charge_power_derating"] = []
+        # Not exactly 0.0: optimization_minlp.py reads these as
+        # `plant_conf.get(key, 9000) or 9000`, so a literal 0.0 is falsy and
+        # silently replaced by the 9000 W default (a pre-existing bug,
+        # unrelated to this feature - see the fixed-loss description above).
+        # A tiny positive value still effectively blocks any meaningful
+        # grid interaction for this test's purposes.
+        self.plant_conf["maximum_power_from_grid"] = 0.01
+        self.plant_conf["maximum_power_to_grid"] = 0.01
+        self.optim_conf["set_use_battery"] = True
+        self.optim_conf["set_battery_dynamic"] = False
+        self.optim_conf["set_nodischarge_to_grid"] = True
+        self.optim_conf["set_nocharge_from_grid"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = True
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["load_type"] = [""]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = df[opt.var_load_cost].to_numpy(dtype=float).copy()
+        unit_load_cost[:] = 0.20
+        unit_prod_price = np.full(n, 0.05)
+        p_pv = np.zeros(n)
+        p_pv[window : 2 * window] = p_chg
+        p_load = np.zeros(n)
+        p_load[:window] = p_dis
+        res = opt.perform_optimization(df, p_pv, p_load, unit_load_cost, unit_prod_price)
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        soc = res["SOC_opt"].to_numpy(dtype=float)
+        cap = self.plant_conf["battery_nominal_energy_capacity"]
+        eff_dis = self.plant_conf["battery_discharge_efficiency"]
+        eff_chg = self.plant_conf["battery_charge_efficiency"]
+        dt_h = float(opt.time_step)
+        expected_soc = []
+        soc_wh = self.plant_conf["battery_target_state_of_charge"] * cap
+        for t in range(2 * window):
+            if t < window:
+                power_flow = p_dis / eff_dis + loss_dis_w  # forced discharge: p_sto_pos == p_dis
+            else:
+                power_flow = -p_chg * eff_chg + loss_chg_w  # forced charge: p_sto_neg == -p_chg
+            soc_wh = soc_wh - power_flow * dt_h
+            expected_soc.append(soc_wh / cap)
+        # Only the forced window is asserted in closed form: beyond it both
+        # p_load and p_pv are 0, so the battery is free to sit idle, and
+        # which of the two fixed-loss terms the solver's choice of
+        # batt_dis_bin technically "applies" there is deliberately
+        # undefined (see the comment on loss_dis_w/loss_chg_w above).
+        np.testing.assert_allclose(soc[: 2 * window], expected_soc, atol=1e-3)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_ev_charger_variable_power(self):
         """A freely-splittable deferrable load with a nonzero
         minimum_power_of_deferrable_loads (an EV charger's real single-phase

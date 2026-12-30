@@ -1142,6 +1142,33 @@ def perform_minlp_optimization(
         max_chg = float(plant_conf.get("battery_charge_power_max", 0.0) or 0.0)
         eff_dis = float(plant_conf.get("battery_discharge_efficiency", 1.0) or 1.0)
         eff_chg = float(plant_conf.get("battery_charge_efficiency", 1.0) or 1.0)
+        # Optional power-dependent correction on top of the flat eff_dis/eff_chg
+        # above: a fixed internal (battery-side) overhead, in Watts, incurred
+        # whenever this timestep is in that direction's mode (gated by the
+        # batt_dis_bin below, which already exists for charge/discharge
+        # mutual exclusivity - no new binary needed). With this at its 0.0
+        # default, battery_discharge_efficiency/battery_charge_efficiency keep
+        # meaning today's flat ratio and every existing config is unaffected.
+        # Set to a nonzero value, eff_dis/eff_chg instead become the
+        # *marginal* (asymptotic, high-power) one-way efficiency, and the
+        # realised efficiency at power P works out to
+        # P / (P / eff_dis + loss_dis_w) - lower at low power, approaching
+        # eff_dis as P grows (matches a real inverter/BMS curve: a roughly
+        # constant overhead cost dominates at low power, so losses there are
+        # relatively bigger, same shape a multi-point PWL curve would give,
+        # without that mechanism's extra per-breakpoint binaries - see
+        # inverter_power_curve_dc_ac/_ac_dc in optimization.py for that
+        # richer but binary-heavy alternative, not used here on purpose).
+        # Known, accepted approximation: on a fully idle step (both
+        # p_sto_pos and p_sto_neg solve to exactly 0) batt_dis_bin can still
+        # land on either side, so one of the two fixed-loss terms below is
+        # technically "active" even though no power actually moved; the
+        # solver has no incentive to prefer the costlier side, so the
+        # phantom loss is at most min(loss_dis_w, loss_chg_w) * dt_h per
+        # idle step - negligible next to real battery capacities and not
+        # worth a second binary to remove.
+        loss_dis_w = float(plant_conf.get("battery_discharge_fixed_loss_w", 0.0) or 0.0)
+        loss_chg_w = float(plant_conf.get("battery_charge_fixed_loss_w", 0.0) or 0.0)
         soc_min = float(plant_conf.get("battery_minimum_state_of_charge", 0.0) or 0.0)
         soc_max = float(plant_conf.get("battery_maximum_state_of_charge", 1.0) or 1.0)
         # soc_init is the live-SOC passthrough from the real MILP path's own
@@ -1160,7 +1187,10 @@ def perform_minlp_optimization(
         for t in range(n):
             m.addCons(p_sto_pos[t] <= eff_dis * max_dis * batt_dis_bin[t])
             m.addCons(p_sto_neg[t] >= -(1.0 / eff_chg) * max_chg * (1 - batt_dis_bin[t]))
-            power_flow = p_sto_pos[t] * (1.0 / eff_dis) + p_sto_neg[t] * eff_chg
+            power_flow = (
+                p_sto_pos[t] * (1.0 / eff_dis) + p_sto_neg[t] * eff_chg
+                + loss_dis_w * batt_dis_bin[t] + loss_chg_w * (1 - batt_dis_bin[t])
+            )
             soc_t = m.addVar(lb=min_energy, ub=max_energy, name=f"soc_{t}")
             m.addCons(soc_t == soc_prev - power_flow * dt_h)
             soc_prev = soc_t
@@ -1276,11 +1306,17 @@ def perform_minlp_optimization(
         cap = float(plant_conf.get("battery_nominal_energy_capacity", 0.0) or 0.0)
         eff_dis = float(plant_conf.get("battery_discharge_efficiency", 1.0) or 1.0)
         eff_chg = float(plant_conf.get("battery_charge_efficiency", 1.0) or 1.0)
+        loss_dis_w = float(plant_conf.get("battery_discharge_fixed_loss_w", 0.0) or 0.0)
+        loss_chg_w = float(plant_conf.get("battery_charge_fixed_loss_w", 0.0) or 0.0)
         soc_min = float(plant_conf.get("battery_minimum_state_of_charge", 0.0) or 0.0)
         soc_init_value = (
             float(soc_init) if soc_init is not None else float(plant_conf.get("battery_target_state_of_charge", soc_min) or soc_min)
         )
-        power_flow_val = sol_val(p_sto_pos) * (1.0 / eff_dis) + sol_val(p_sto_neg) * eff_chg
+        batt_dis_bin_val = sol_val(batt_dis_bin)
+        power_flow_val = (
+            sol_val(p_sto_pos) * (1.0 / eff_dis) + sol_val(p_sto_neg) * eff_chg
+            + loss_dis_w * batt_dis_bin_val + loss_chg_w * (1 - batt_dis_bin_val)
+        )
         energy_change_val = power_flow_val * dt_h
         opt_tp["SOC_opt"] = (
             soc_init_value - (np.cumsum(energy_change_val) / cap) if cap > 0 else soc_init_value

@@ -482,6 +482,14 @@ function loadConfigurationListView(param_definitions, config, list_template) {
     // a count change takes effect on the next Save + page reload.
     "heatpump_number_of_rooms",
     "heatpump_number_of_units",
+    // set_use_heatpump/set_use_boiler/set_use_ev_charger have the exact same
+    // dedicated section-header toggle-pill (configuration_list.html) as
+    // set_use_battery/set_use_pv above, just never added here - confirmed
+    // live as a real duplicate "Enable Heat Pump" row in the Heat Pump
+    // section body, on top of the already-correct header toggle.
+    "set_use_heatpump",
+    "set_use_boiler",
+    "set_use_ev_charger",
   ];
 
   //get the main container and append list template html

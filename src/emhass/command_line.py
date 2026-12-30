@@ -245,10 +245,14 @@ def _attach_ui_metadata(
         step_hours = float(raw_step) / 60.0
 
     # Friendly per-load names for the "P_deferrableN" chart/heatmap traces -
-    # a thermal room's own name (def_load_config[k].thermal_battery.name)
-    # wins over load_names[k], matching how each is otherwise surfaced to
-    # the user; None where neither is set, so get_injection_dict leaves that
-    # trace's raw column name alone.
+    # a thermal room's own name (def_load_config[k].thermal_battery.name) or
+    # an EV charger's own name (def_load_config[k].name - utils.py's EV
+    # auto-append puts "name" as a sibling of "ev_battery", not nested
+    # inside it like the room case, confirmed live: an EV charger named via
+    # ev_charger_names still showed as the raw "P_deferrable3" trace before
+    # this check existed) wins over load_names[k], matching how each is
+    # otherwise surfaced to the user; None where none is set, so
+    # get_injection_dict leaves that trace's raw column name alone.
     def_load_config = optim_conf.get("def_load_config") or []
     load_names_cfg = optim_conf.get("load_names") or []
     load_display_names = []
@@ -258,6 +262,8 @@ def _attach_ui_metadata(
             thermal_battery = def_load_config[k].get("thermal_battery")
             if isinstance(thermal_battery, dict) and thermal_battery.get("name"):
                 name = str(thermal_battery["name"])
+            elif def_load_config[k].get("ev_battery") and def_load_config[k].get("name"):
+                name = str(def_load_config[k]["name"])
         if name is None and k < len(load_names_cfg) and load_names_cfg[k]:
             name = str(load_names_cfg[k])
         load_display_names.append(name)

@@ -31,6 +31,7 @@ from emhass.command_line import (
     SetupContext,
     _apply_df_freq_horizon,
     _apply_dynamic_price_markup,
+    _attach_ui_metadata,
     _get_closest_index,
     _label_day_profile,
     _load_opt_res_latest,
@@ -7115,6 +7116,46 @@ class TestWeatherCsvShorterThanGrid(unittest.IsolatedAsyncioTestCase):
             result = await self._inputs("dayahead-optim", self.CSV_ROWS_SHIPPED, fall_back)
         self.assertFalse(result)
         self.assertTrue(any("48 rows for 50 forecast steps" in m for m in logs.output))
+
+
+class TestAttachUiMetadataLoadDisplayNames(unittest.TestCase):
+    """_attach_ui_metadata's load_display_names must resolve an EV charger's
+    own name (def_load_config[k]["name"], a sibling of "ev_battery" - see
+    utils.py's EV auto-append) the same way it already resolves a thermal
+    room's name (nested inside def_load_config[k]["thermal_battery"]) -
+    confirmed live: an EV charger named via ev_charger_names still showed as
+    the raw "P_deferrable3" trace before this check existed."""
+
+    def test_ev_name_resolves(self):
+        opt_res = pd.DataFrame({"P_deferrable0": [1.0], "P_deferrable1": [2.0]})
+        input_data_dict = {
+            "optim_conf": {
+                "number_of_deferrable_loads": 2,
+                "load_names": [],
+                "def_load_config": [
+                    {"thermal_battery": {"name": "Woonkamer"}},
+                    {"_source": "ev_auto", "name": "Auto", "ev_battery": {"capacity_kwh": 50.0}},
+                ],
+            },
+            "retrieve_hass_conf": {},
+        }
+        _attach_ui_metadata(opt_res, input_data_dict, action_name="naive-mpc-optim")
+        self.assertEqual(
+            opt_res.attrs["emhass_ui_meta"]["load_display_names"], ["Woonkamer", "Auto"]
+        )
+
+    def test_unnamed_ev_falls_back_to_none(self):
+        opt_res = pd.DataFrame({"P_deferrable0": [1.0]})
+        input_data_dict = {
+            "optim_conf": {
+                "number_of_deferrable_loads": 1,
+                "load_names": [],
+                "def_load_config": [{"_source": "ev_auto", "ev_battery": {"capacity_kwh": 50.0}}],
+            },
+            "retrieve_hass_conf": {},
+        }
+        _attach_ui_metadata(opt_res, input_data_dict, action_name="naive-mpc-optim")
+        self.assertEqual(opt_res.attrs["emhass_ui_meta"]["load_display_names"], [None])
 
 
 if __name__ == "__main__":

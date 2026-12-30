@@ -21186,6 +21186,94 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    async def test_weather_curve_minlp_scip_soft_comfort_constraint(self):
+        """min_temperatures/max_temperatures (optimization_minlp.py's T_air
+        bound, see _MAX_COMFORT_SLACK_DEGREES/_COMFORT_SHORTFALL_PENALTY_PER_DEGREE)
+        must be a SOFT floor/ceiling, not a hard one: a comfort target the
+        room's own heating capacity genuinely cannot reach must still return
+        a usable plan with a bounded, visible shortfall, not a bare
+        "Infeasible" with no plan at all (this is what real cold-snap data on
+        the NUC hit - see memory/project_emhass_rc_supply_temp_milp.md).
+        Pinning the heating-curve's supply temperature to barely above
+        start_temperature (min_supply == max_supply == 19.5, room starts at
+        19.0) deterministically caps how far T_air can ever rise, regardless
+        of outdoor temperature or RC-physics fit - so requiring 23.0C is
+        unreachable by construction, not by tuning cold-weather subtleties."""
+        n = 48
+        outdoor_temps = np.full(n, 19.0)  # mild - isolates the supply-temp cap as the only bottleneck
+
+        from emhass.thermal.thermal_mass_physics import DEFAULT_X0, PARAM_NAMES
+
+        rc_params = dict(zip(PARAM_NAMES, [float(x) for x in DEFAULT_X0], strict=True))
+        rc_params.update({"carnot_efficiency": 0.45, "emitter_power_scale_w": 100.0, "cop_sensitivity": 0.0})
+        heating_curve = {"slope": -1.0, "offset": 30.0, "min_supply": 19.5, "max_supply": 19.5}
+        unreachable_min_temp = 23.0
+        thermal_config = {
+            "rc_physics_dispatch": {"params": rc_params},
+            "supply_temp_is_decision_variable": True,
+            "heating_curve": heating_curve,
+            "heatpump_group_member": True,
+            "start_temperature": 19.0,
+            "min_temperatures": [None] + [unreachable_min_temp] * (n - 1),
+            "max_temperatures": [None] + [30.0] * (n - 1),
+            "sense": "heat",
+        }
+        self.optim_conf["weather_curve_solver"] = "minlp_scip"
+        self.plant_conf["heatpump_nominal_power"] = 3000.0
+        self.plant_conf["number_of_batteries"] = 0
+        self.plant_conf["maximum_power_from_grid"] = 100000.0
+        self.plant_conf["maximum_power_to_grid"] = 100000.0
+        self.optim_conf["set_use_battery"] = False
+        self.optim_conf["set_use_boiler"] = False
+        self.optim_conf["set_use_ev_charger"] = False
+        self.optim_conf["set_use_heatpump"] = False
+        self.optim_conf["set_use_pv"] = False
+        self.optim_conf["number_of_deferrable_loads"] = 1
+        self.optim_conf["nominal_power_of_deferrable_loads"] = [3000.0]
+        self.optim_conf["lp_solver_timeout"] = 30
+        self.optim_conf["minimum_power_of_deferrable_loads"] = [0.0]
+        self.optim_conf["is_electric_load"] = [True]
+        self.optim_conf["cost_forecast_per_deferrable_load"] = [None]
+        self.optim_conf["operating_hours_of_each_deferrable_load"] = [0]
+        self.optim_conf["treat_deferrable_load_as_semi_cont"] = [False]
+        self.optim_conf["set_deferrable_load_single_constant"] = [False]
+        self.optim_conf["set_deferrable_startup_penalty"] = [0.0]
+        self.optim_conf["deferrable_load_max_cost"] = [0.0]
+        self.optim_conf["start_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["end_timesteps_of_each_deferrable_load"] = [0]
+        self.optim_conf["set_deferrable_max_startups"] = [0]
+        self.optim_conf["def_minimum_on_time"] = [0]
+        self.optim_conf["def_minimum_off_time"] = [0]
+        self.optim_conf["load_type"] = [""]
+        self.optim_conf["def_load_config"] = [{"thermal_battery": thermal_config}]
+        opt = self.create_optimization()
+
+        df = self.prepare_forecast_data()
+        df = df.copy()
+        df["outdoor_temperature_forecast"] = outdoor_temps
+        unit_load_cost = np.full(n, 0.30)
+        unit_prod_price = np.full(n, 0.05)
+        res = opt.perform_optimization(
+            df, np.zeros(n), np.full(n, 300.0), unit_load_cost, unit_prod_price
+        )
+
+        self.assertIn(opt.optim_status, ("Optimal", "Optimal (Incumbent)", "Timelimit"))
+        shortfall = res["comfort_shortfall_heater0"].to_numpy(dtype=float)
+        predicted_temp = res["predicted_temp_heater0"].to_numpy(dtype=float)
+        # Genuinely unreachable (by construction, see the supply-temp pin
+        # above) - a real, bounded, visible shortfall must appear, not 0.
+        self.assertTrue(np.any(shortfall[1:] > 0.5))
+        # Bounded: never more than _MAX_COMFORT_SLACK_DEGREES past the target.
+        self.assertTrue(np.all(shortfall <= 5.0 + 1e-6))
+        # The shortfall must be consistent with the actual predicted temperature:
+        # slack is exactly what T_air was allowed to miss the floor by.
+        np.testing.assert_allclose(
+            np.maximum(0.0, unreachable_min_temp - predicted_temp[1:]), shortfall[1:], atol=0.05
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_soc_init_passthrough(self):
         """perform_optimization's soc_init kwarg (the real MILP path's live-SOC
         passthrough) must reach perform_minlp_optimization too, not only the

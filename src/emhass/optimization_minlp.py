@@ -128,6 +128,17 @@ _TEMP_BOUND = (-20.0, 40.0)
 _BIG_M_DELTA_SUPPLY = 150.0
 _ELEC_HP_UB_W = 20000.0
 _MIN_INV_COP, _MAX_INV_COP = 1.0 / 8.0, 1.0
+# min_temperatures/max_temperatures are a soft floor/ceiling, not a hard one:
+# a cold enough outdoor forecast combined with a high enough comfort target can
+# make the hard version genuinely unreachable (confirmed on real data - see
+# memory/project_emhass_rc_supply_temp_milp.md), which previously surfaced as a
+# bare "Infeasible" with no plan at all. _MAX_COMFORT_SLACK_DEGREES bounds how
+# far the room is allowed to miss the band; _COMFORT_SHORTFALL_PENALTY_PER_DEGREE
+# mirrors optimization.py's own _COMFORT_VIOLATION_PENALTY_PER_DEGREE scale so
+# the solver only ever uses slack when truly unavoidable, never as a cheaper
+# alternative to heating.
+_MAX_COMFORT_SLACK_DEGREES = 5.0
+_COMFORT_SHORTFALL_PENALTY_PER_DEGREE = 1000.0
 
 
 def add_min_on_off_time_constraints(m, binary_var: list, min_on_steps: int, min_off_steps: int) -> None:
@@ -615,7 +626,7 @@ def perform_minlp_optimization(
     # here measurably slows every downstream constraint that scales off it
     # (h/emit_raw/qemit_scaled/heat_rate_total/Q_emit's own EMA, via
     # q_emit_ub below).
-    lowest_t_air_floor = min(float(np.min(min_temp_arr)), start_temperature)
+    lowest_t_air_floor = min(float(np.min(min_temp_arr)) - _MAX_COMFORT_SLACK_DEGREES, start_temperature)
     big_m_delta_supply = min(max_supply - lowest_t_air_floor, _BIG_M_DELTA_SUPPLY)
     # Q_emit is an EMA of emit_raw (below), itself bounded by big_m_delta_supply,
     # so that same bound is already valid here - a convex combination of
@@ -694,6 +705,18 @@ def perform_minlp_optimization(
     elec_hp_ub = min(2.0 * nominal_power_hp, _ELEC_HP_UB_W)
     elec_hp = [m.addVar(lb=0.0, ub=elec_hp_ub, name=f"elec_hp_{t}") for t in range(n)]
 
+    # Soft comfort band: how far T_air[t] is allowed to fall short of
+    # min_temp_arr[t]/overshoot max_temp_arr[t] when the hard version would be
+    # infeasible. t=0 has no slack (T_air[0] is pinned to start_temperature,
+    # never constrained against the band at all) - zero-length vars (lb=ub=0)
+    # keep sol_val/the objective sum uniform over range(n) without a branch.
+    comfort_slack_min = [m.addVar(lb=0.0, ub=0.0, name="comfort_slack_min_0")] + [
+        m.addVar(lb=0.0, ub=_MAX_COMFORT_SLACK_DEGREES, name=f"comfort_slack_min_{t}") for t in range(1, n)
+    ]
+    comfort_slack_max = [m.addVar(lb=0.0, ub=0.0, name="comfort_slack_max_0")] + [
+        m.addVar(lb=0.0, ub=_MAX_COMFORT_SLACK_DEGREES, name=f"comfort_slack_max_{t}") for t in range(1, n)
+    ]
+
     # Optional minimum on/off time for heat_on itself - real heat pump
     # anti-short-cycle protection (the same concept the real MILP already
     # applies to deferrable loads via def_minimum_on_time/off_time, just
@@ -760,8 +783,8 @@ def perform_minlp_optimization(
             + bias
         )
         m.addCons(T_air[t] == T_air[t - 1] + dt_h * d_air_dt)
-        m.addCons(T_air[t] >= min_temp_arr[t])
-        m.addCons(T_air[t] <= max_temp_arr[t])
+        m.addCons(T_air[t] >= min_temp_arr[t] - comfort_slack_min[t])
+        m.addCons(T_air[t] <= max_temp_arr[t] + comfort_slack_max[t])
 
         qemit_scaled = m.addVar(lb=0.0, ub=q_emit_ub * emitter_power_scale_w, name=f"qscaled_{t}")
         m.addCons(qemit_scaled == Q_emit[t] * emitter_power_scale_w)
@@ -1081,7 +1104,10 @@ def perform_minlp_optimization(
         (float(unit_load_cost[t]) * p_grid_pos[t] + float(unit_prod_price[t]) * p_grid_neg[t])
         for t in range(n)
     ) * (dt_h / 1000.0)
-    m.setObjective(true_cost, "minimize")
+    comfort_shortfall_cost = quicksum(
+        (comfort_slack_min[t] + comfort_slack_max[t]) for t in range(n)
+    ) * _COMFORT_SHORTFALL_PENALTY_PER_DEGREE
+    m.setObjective(true_cost + comfort_shortfall_cost, "minimize")
 
     m.optimize()
     status_raw = m.getStatus()
@@ -1184,6 +1210,13 @@ def perform_minlp_optimization(
     opt_tp[f"min_temp_heater{k_room}"] = np.round(min_temp_arr[:n], 2)
     opt_tp[f"max_temp_heater{k_room}"] = np.round(max_temp_arr[:n], 2)
     opt_tp[f"outdoor_temp_heater{k_room}"] = np.round(np.asarray(outdoor[:n], dtype=float), 2)
+    # Additive-only: how far T_air was actually allowed to miss the comfort
+    # band (see _MAX_COMFORT_SLACK_DEGREES above) - solves to 0 whenever the
+    # hard band was reachable, so any nonzero value here is a real, visible
+    # comfort shortfall rather than one silently absorbed by the solver.
+    opt_tp[f"comfort_shortfall_heater{k_room}"] = np.round(
+        sol_val(comfort_slack_min) + sol_val(comfort_slack_max), 2
+    )
     if supply_tau_h is not None:
         # Additive-only (AGENTS.md Section 3 rule 5): the real water/refrigerant
         # temperature actually driving the physics, lagging the setpoint above.

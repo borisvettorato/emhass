@@ -6790,6 +6790,7 @@ async def dayahead_forecast_optim(
     _t0 = _time.monotonic()
     await _apply_manual_load_runtime_overrides(input_data_dict, logger)
     await _resolve_live_room_start_temperatures(input_data_dict, logger)
+    await _resolve_live_soc_init(input_data_dict, logger, caller="dayahead-optim")
     soc_init = input_data_dict["params"]["passed_data"].get("soc_init")
     soc_final = input_data_dict["params"]["passed_data"].get("soc_final")
     # Honour the already-incurred billing-period peak under a capacity tariff,
@@ -6887,12 +6888,15 @@ async def dayahead_forecast_optim(
     return opt_res_dayahead
 
 
-async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) -> None:
+async def _resolve_live_soc_init(
+    input_data_dict: dict, logger: logging.Logger, caller: str = "naive-mpc-optim"
+) -> None:
     """Fill in soc_init from the configured sensor_battery_state_of_charge
     read live, for any battery the caller did not pass soc_init for
-    explicitly (left as the None marker by treat_runtimeparams's
-    naive-mpc-optim branch) - mirrors how PV/load forecasts are already
-    fetched live for this mode, instead of silently defaulting to
+    explicitly (left as the None marker by treat_runtimeparams) - mirrors
+    how PV/load forecasts (and, via _resolve_live_room_start_temperatures,
+    room temperatures) are already fetched live for both naive-mpc-optim
+    and dayahead-optim, instead of silently defaulting to
     battery_target_state_of_charge as if it were the real current level.
 
     Falls back to battery_target_state_of_charge (today's behaviour) for a
@@ -6902,6 +6906,9 @@ async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) 
     Home Assistant typically reports SOC as a 0-100 percentage while
     soc_init is a 0-1 fraction; a read already <= 1.0 is kept as-is (a
     sensor that already reports a fraction).
+
+    :param caller: the action name, used only in log messages, so a
+        dayahead-optim call logs that instead of naive-mpc-optim's own text.
     """
     passed_data = input_data_dict["params"]["passed_data"]
     soc_init = passed_data.get("soc_init")
@@ -6926,8 +6933,9 @@ async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) 
         sensor = sensor_list[k] if k < len(sensor_list) else None
         if not sensor:
             logger.info(
-                "naive-mpc-optim: soc_init not provided and sensor_battery_state_of_charge "
+                "%s: soc_init not provided and sensor_battery_state_of_charge "
                 "is not configured for battery %d; using battery_target_state_of_charge=%s",
+                caller,
                 k,
                 target_k,
             )
@@ -6935,8 +6943,9 @@ async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) 
         value = await rh.get_current_state(sensor)
         if value is None:
             logger.warning(
-                "naive-mpc-optim: soc_init not provided and live sensor '%s' is unavailable; "
+                "%s: soc_init not provided and live sensor '%s' is unavailable; "
                 "using battery_target_state_of_charge=%s instead",
+                caller,
                 sensor,
                 target_k,
             )
@@ -6944,7 +6953,8 @@ async def _resolve_live_soc_init(input_data_dict: dict, logger: logging.Logger) 
         if value > 1.0:
             value = value / 100.0
         logger.info(
-            "naive-mpc-optim: soc_init not provided; using live sensor '%s' = %.3f",
+            "%s: soc_init not provided; using live sensor '%s' = %.3f",
+            caller,
             sensor,
             value,
         )

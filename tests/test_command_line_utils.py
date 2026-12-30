@@ -858,6 +858,46 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         self.assertLess(forged, 8000)
         self.assertFalse(any("\nERROR" in line for line in logs.output), logs.output)
 
+    async def test_dayahead_forecast_optim_resolves_live_soc_init(self):
+        """dayahead-optim must resolve soc_init from the live battery SOC
+        sensor when not passed explicitly, exactly as naive-mpc-optim
+        already does (see _resolve_live_soc_init) - both read the current
+        state "now", so the day-ahead plan should start from the same real
+        level the rolling MPC loop would."""
+        params = await TestCommandLineAsyncUtils.get_test_params()
+        params["optim_conf"]["set_use_battery"] = True
+        runtimeparams = {
+            "load_cost_forecast": [0.1] * 48,
+            "prod_price_forecast": [0.05] * 48,
+        }
+        params["passed_data"] = runtimeparams
+        input_data_dict = await set_input_data_dict(
+            emhass_conf,
+            "profit",
+            orjson.dumps(params).decode("utf-8"),
+            orjson.dumps(runtimeparams).decode("utf-8"),
+            "dayahead-optim",
+            logger,
+            get_data_from_file=True,
+        )
+        input_data_dict["rh"].get_current_state = AsyncMock(return_value=42.0)
+        mock_res = pd.DataFrame(index=input_data_dict["df_input_data_dayahead"].index)
+        mock_res["p_grid"] = 0.0
+        captured = {}
+
+        def fake_perform(*args, **kwargs):
+            captured["soc_init"] = kwargs.get("soc_init")
+            return mock_res
+
+        input_data_dict["opt"].perform_dayahead_forecast_optim = MagicMock(
+            side_effect=fake_perform
+        )
+        await dayahead_forecast_optim(input_data_dict, logger)
+        self.assertAlmostEqual(captured["soc_init"], 0.42)
+        input_data_dict["rh"].get_current_state.assert_awaited_once_with(
+            "sensor.battery_state_of_charge"
+        )
+
     async def test_dayahead_forecast_optim_keeps_stage_times_positional(self):
         """stage_times keeps its positional slot after soc_final; the new
         current_period_peak argument comes after it."""
@@ -1226,6 +1266,23 @@ class TestCommandLineAsyncUtils(unittest.IsolatedAsyncioTestCase):
         await _resolve_live_soc_init(input_data_dict, logger)
         self.assertEqual(input_data_dict["params"]["passed_data"]["soc_init"], 0.42)
         rh.get_current_state.assert_not_awaited()
+
+    async def test_resolve_live_soc_init_logs_the_given_caller(self):
+        rh = Mock()
+        rh.get_current_state = AsyncMock(return_value=76.0)
+        input_data_dict = {
+            "rh": rh,
+            "params": {
+                "passed_data": {"soc_init": None},
+                "plant_conf": {"battery_target_state_of_charge": 0.6},
+                "retrieve_hass_conf": {
+                    "sensor_battery_state_of_charge": "sensor.battery_state_of_charge"
+                },
+            },
+        }
+        with self.assertLogs(logger, level="INFO") as logs:
+            await _resolve_live_soc_init(input_data_dict, logger, caller="dayahead-optim")
+        self.assertTrue(any("dayahead-optim: soc_init not provided" in m for m in logs.output))
 
     async def test_resolve_live_room_start_temperatures_uses_live_sensor(self):
         with tempfile.TemporaryDirectory() as tmpdir:

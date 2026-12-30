@@ -8234,6 +8234,24 @@ class TestCompileHeatTopology(unittest.TestCase):
         self.assertNotIn("max_thermal_power", out["def_load_config"][1]["thermal_source"])
 
 
+class TestLoadHeatpumpUnits(unittest.TestCase):
+    """heatpump_unit_supply_tau_h (new param): _load_heatpump_units must read
+    it alongside the other weather_curve unit fields (curve_slope/intercept,
+    supply_temp_min/max), defaulting to 0.0 for a config that predates it -
+    0.0 behaves identically to the key being absent entirely in
+    optimization_minlp.py's own supply_tau_h handling (clips to no lag)."""
+
+    def test_default_is_zero(self):
+        logger = logging.getLogger("emhass.utils")
+        units = utils._load_heatpump_units({}, logger)
+        self.assertEqual(units[0]["supply_tau_h"], 0.0)
+
+    def test_configured_value_is_read(self):
+        logger = logging.getLogger("emhass.utils")
+        units = utils._load_heatpump_units({"heatpump_unit_supply_tau_h": [0.2]}, logger)
+        self.assertEqual(units[0]["supply_tau_h"], 0.2)
+
+
 class TestRuntimeBanner(unittest.TestCase):
     def test_log_runtime_banner_logs_info(self):
         from emhass.utils import log_runtime_banner

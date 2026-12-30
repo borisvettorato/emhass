@@ -10207,6 +10207,9 @@ def _load_heatpump_units(optim_conf: dict, logger: logging.Logger) -> list[dict]
     supply_temp_max = check_def_loads(
         num_units, optim_conf, 70.0, "heatpump_unit_supply_temp_max", logger
     )
+    supply_tau_h = check_def_loads(
+        num_units, optim_conf, 0.0, "heatpump_unit_supply_tau_h", logger
+    )
     units = []
     for i in range(num_units):
         unit_name = str(names[i]).strip() if i < len(names) and names[i] else ""
@@ -10219,6 +10222,7 @@ def _load_heatpump_units(optim_conf: dict, logger: logging.Logger) -> list[dict]
                 "curve_intercept": float(curve_intercept[i]),
                 "supply_temp_min": float(supply_temp_min[i]),
                 "supply_temp_max": float(supply_temp_max[i]),
+                "supply_tau_h": float(supply_tau_h[i]),
             }
         )
     return units
@@ -10974,6 +10978,12 @@ async def _append_room_thermal_loads(params: dict, logger: logging.Logger, emhas
                     "offset": unit["curve_intercept"],
                     "min_supply": unit["supply_temp_min"],
                     "max_supply": unit["supply_temp_max"],
+                    # 0.0 (the default) behaves identically to the key being
+                    # absent (optimization_minlp.py's own supply_tau_h
+                    # handling clips dt_h/max(0.0, 1e-6) to 1.0 - no lag) -
+                    # always including it keeps this compile step the one
+                    # place that decides the shape of heating_curve.
+                    "supply_tau_h": unit["supply_tau_h"],
                 }
             # Every room (and the dispatch load below) counts toward the
             # shared heat pump's aggregate duty signal, regardless of

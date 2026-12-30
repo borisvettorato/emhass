@@ -391,6 +391,9 @@
   "heatpump_unit_nominal_power": [
     3000.0
   ],
+  "heatpump_unit_supply_tau_h": [
+    0.0
+  ],
   "heatpump_unit_supply_temp_max": [
     70.0
   ],

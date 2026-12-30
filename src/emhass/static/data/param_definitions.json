@@ -2084,6 +2084,13 @@
       "input": "array.float",
       "default_value": 70.0,
       "unit": "°C"
+    },
+    "heatpump_unit_supply_tau_h": {
+      "friendly_name": "Supply temperature time constant (h)",
+      "Description": "Only used when this unit's 'Control strategy' is weather_curve, and only by the experimental minlp_scip weather_curve_solver. Models the heating water loop's own thermal lag behind the optimizer's commanded supply-temperature setpoint, so the plan can't jump the real flow temperature instantly between timesteps. Leave at 0 (the default) to keep today's behaviour - no lag modelled.",
+      "input": "array.float",
+      "default_value": 0.0,
+      "unit": "h"
     }
   },
   "Rooms": {

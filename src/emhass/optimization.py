@@ -13785,6 +13785,25 @@ class Optimization:
                     "DEBUG minlp_scip pre-solve dump: %s",
                     __import__("orjson").dumps(debug_dump).decode(),
                 )
+                full_dump = {
+                    "outdoor_temp_full": [round(float(x), 1) for x in _np.asarray(
+                        data_opt.get("outdoor_temperature_forecast", []), dtype=float
+                    )],
+                    "p_load_full": [round(float(x), 0) for x in _np.asarray(p_load, dtype=float)],
+                    "p_pv_full": [round(float(x), 0) for x in _np.asarray(p_pv, dtype=float)],
+                    "room_min_temps_full": [
+                        round(float(x), 1) for x in _np.asarray(
+                            room_cfg.get("min_temperatures", []), dtype=float
+                        )
+                    ],
+                    "unit_load_cost_full": [
+                        round(float(x), 4) for x in _np.asarray(unit_load_cost, dtype=float)
+                    ],
+                }
+                self.logger.warning(
+                    "DEBUG minlp_scip pre-solve full arrays: %s",
+                    __import__("orjson").dumps(full_dump).decode(),
+                )
             except Exception as debug_exc:  # never let the dump break a real solve
                 self.logger.warning("DEBUG dump failed (non-fatal): %s", debug_exc)
             return perform_minlp_optimization(

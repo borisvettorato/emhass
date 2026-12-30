@@ -158,7 +158,14 @@ _COMFORT_SHORTFALL_PENALTY_PER_DEGREE = 1000.0
 # alongside it for the opposite case (a small, comfort-penalty-free
 # objective) where it can be the tighter of the two. lp_solver_timeout
 # remains the backstop if proving this takes too long on a harder instance.
-_MAX_EFFECTIVE_REL_GAP = 1e-5
+# 1e-5 was tried first and confirmed too aggressive on the real live
+# instance (room+EV+battery+phase balance, not the smaller unit-test
+# scenarios): combined with the 192 new cop_box_bin binaries the COP fix
+# above adds, it hit the full lp_solver_timeout (180s) with gap=3.1 (310%!)
+# and nodes=3947 - worse than the old 1% default's 2s/nodes=1. 1e-3 is a
+# much smaller ask (10x tighter than the pre-fix 1%, not 100000x) and is
+# the value to re-verify live before trusting it.
+_MAX_EFFECTIVE_REL_GAP = 1e-3
 _MAX_ABS_GAP_EUR = 0.01
 
 

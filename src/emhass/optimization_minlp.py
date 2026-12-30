@@ -139,6 +139,27 @@ _MIN_INV_COP, _MAX_INV_COP = 1.0 / 8.0, 1.0
 # alternative to heating.
 _MAX_COMFORT_SLACK_DEGREES = 5.0
 _COMFORT_SHORTFALL_PENALTY_PER_DEGREE = 1000.0
+# lp_solver_mip_rel_gap is a RELATIVE tolerance, scaled against the whole
+# objective - once _COMFORT_SHORTFALL_PENALTY_PER_DEGREE above makes that
+# objective large (any real comfort shortfall), 1% of it can be many EUR,
+# dwarfing the real electricity-cost savings (EV timing, battery cycling,
+# COP) the rest of the model is built to find. Confirmed live: objective
+# ~9832 (almost all comfort penalty), 1% gap left ~98 EUR of slack, hiding a
+# COP sitting 4-5x above its own Carnot floor and a battery that never
+# cycled again after one discharge. SCIP's gap/absgap stopping checks are
+# independent ORs - whichever of (configured relative gap * objective) or
+# limits/absgap is the LOOSER (larger) one is always satisfied first as the
+# search's gap shrinks, so an absgap alone cannot tighten anything past
+# whatever the relative gap already implies; only actually tightening the
+# relative gap itself gives a bound that holds regardless of how large the
+# comfort penalty happens to be. _MAX_EFFECTIVE_REL_GAP caps the EFFECTIVE
+# relative gap used below (never looser than the caller's own config, which
+# predates this large-magnitude penalty term); _MAX_ABS_GAP_EUR is kept
+# alongside it for the opposite case (a small, comfort-penalty-free
+# objective) where it can be the tighter of the two. lp_solver_timeout
+# remains the backstop if proving this takes too long on a harder instance.
+_MAX_EFFECTIVE_REL_GAP = 1e-5
+_MAX_ABS_GAP_EUR = 0.01
 
 
 def add_min_on_off_time_constraints(m, binary_var: list, min_on_steps: int, min_off_steps: int) -> None:
@@ -652,7 +673,12 @@ def perform_minlp_optimization(
     elif mip_gap > 1:
         logger.warning("lp_solver_mip_rel_gap=%s exceeds 1.0 (100%%), clamping to 1.0", mip_gap)
         mip_gap = 1.0
+    # See _MAX_EFFECTIVE_REL_GAP/_MAX_ABS_GAP_EUR above for why both are
+    # needed: this module's own comfort-shortfall penalty can make the
+    # configured relative gap alone hide real EUR-scale savings.
+    mip_gap = min(mip_gap, _MAX_EFFECTIVE_REL_GAP)
     m.setRealParam("limits/gap", mip_gap)
+    m.setRealParam("limits/absgap", _MAX_ABS_GAP_EUR)
 
     T_air = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_air_{t}") for t in range(n)]
     T_mass = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_mass_{t}") for t in range(n)]
@@ -697,6 +723,12 @@ def perform_minlp_optimization(
 
     heat_on = [m.addVar(vtype="B", name=f"heat_on_{t}") for t in range(n)]
     inv_cop = [m.addVar(lb=_MIN_INV_COP, ub=_MAX_INV_COP, name=f"inv_cop_{t}") for t in range(n)]
+    # Pins inv_cop[t] to exactly max(_MIN_INV_COP, carnot_floor(t)) - see the
+    # cop_{t}/cop_box_{t}/cop_carnot_{t} constraints below. cop_box_bin[t]=1
+    # means the COP-8 box floor is the binding one (mild outdoor temps);
+    # =0 means the Carnot floor is. t=0 is unused (elec_hp[0]==0 below makes
+    # inv_cop[0] itself irrelevant) but kept for index-uniformity with inv_cop.
+    cop_box_bin = [m.addVar(vtype="B", name=f"cop_box_bin_{t}") for t in range(n)]
     # nominal_power_hp (validated > 0 above) is the real configured heat pump
     # rating - a 2x margin above it (for defrost/COP-sensitivity transients)
     # is still far tighter than the generic _ELEC_HP_UB_W=20000 for any real
@@ -743,6 +775,30 @@ def perform_minlp_optimization(
         # Carnot inv_cop can fall below the 1/8 (COP<=8) box floor at mild
         # outdoor temps (see memory/project_emhass_nuc_oom_milp_minlp.md).
         m.addCons(inv_cop[t] * (carnot_eff * supply_k) >= (supply_k - out_k), name=f"cop_{t}")
+        # The line above only pins a LOWER bound - nothing previously stopped
+        # inv_cop[t] from floating arbitrarily above it, burning extra
+        # electricity for the same heat_rate_total (elec_hp[t] = heat_rate_total
+        # * inv_cop[t]) with zero benefit anywhere in the model. Confirmed as a
+        # real exploit on live data: inv_cop sitting at 0.73 when the Carnot
+        # floor at that exact outdoor/supply pair was 0.158 - same exact
+        # failure MODE the h/relu_bin exact-max tie above already exists to
+        # prevent, just never applied here. Pin inv_cop[t] == max(_MIN_INV_COP,
+        # carnot_floor) exactly via the same disjunctive big-M pattern:
+        # cop_box_bin[t]=1 selects the box floor (only ever feasible when the
+        # Carnot floor is actually below _MIN_INV_COP - mild outdoor temps),
+        # =0 selects the Carnot floor (only feasible when it is >= _MIN_INV_COP
+        # - the current, colder case). Exactly one of the two is feasible at
+        # any (out_k, supply_k) pair, enforced by the line above interacting
+        # with whichever of the two constraints below is tight.
+        cop_big_m = _MAX_INV_COP * carnot_eff * (max_supply + 273.15) + abs(min_supply - out_c)
+        m.addCons(
+            inv_cop[t] * (carnot_eff * supply_k) <= (supply_k - out_k) + cop_big_m * cop_box_bin[t],
+            name=f"cop_carnot_tie_{t}",
+        )
+        m.addCons(
+            inv_cop[t] <= _MIN_INV_COP + (_MAX_INV_COP - _MIN_INV_COP) * (1 - cop_box_bin[t]),
+            name=f"cop_box_tie_{t}",
+        )
 
         delta_supply = supply_actual[t] - T_air[t - 1]
         h = m.addVar(lb=0.0, ub=big_m_delta_supply, name=f"h_{t}")

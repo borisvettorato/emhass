@@ -238,6 +238,7 @@ def _apply_minlp_warm_start(
     """
     cached = _MinlpWarmStartCache.get(key)
     if cached is None:
+        logger.info("minlp_scip: warm start not attempted (nothing cached yet for this structure)")
         return False
     old_first_step, old_dt_h, old_values = cached
     if old_dt_h != dt_h:
@@ -262,7 +263,14 @@ def _apply_minlp_warm_start(
             m.freeSol(sol)
             return False
         accepted = bool(m.addSol(sol))
-        logger.debug(
+        # INFO, not DEBUG: this is the one line that tells an operator (or a
+        # live log read after the fact) whether a given solve actually got a
+        # warm start - the same visibility level as the "minlp_scip: status="
+        # line right after it, which this is otherwise indistinguishable from
+        # in a timelimit/timelimit comparison (shift=0 within the same 15-min
+        # step, matched=all, STILL accepted=False, is a real and otherwise
+        # silent failure mode worth seeing without re-running at DEBUG).
+        logger.info(
             "minlp_scip: warm start offered (%d/%d vars matched, shift=%d steps), accepted=%s",
             matched,
             len(all_vars),

@@ -110,6 +110,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 
 import numpy as np
 import pandas as pd
@@ -167,6 +168,128 @@ _COMFORT_SHORTFALL_PENALTY_PER_DEGREE = 1000.0
 # the value to re-verify live before trusting it.
 _MAX_EFFECTIVE_REL_GAP = 1e-3
 _MAX_ABS_GAP_EUR = 0.01
+
+
+class _MinlpWarmStartCache:
+    """In-memory cache of the last accepted minlp_scip solution, to seed the
+    next call's search instead of starting from scratch every time.
+
+    Unlike command_line.py's OptimizationCache (which skips rebuilding the
+    CVXPY problem itself), this module always rebuilds its pyscipopt model
+    from scratch regardless - rebuilding here is cheap. What is expensive is
+    the branch-and-bound search, and for a rolling horizon (the real
+    naive-mpc-optim loop, called every cycle with the same number of steps n
+    and the same dt_h, just a later first step) the previous cycle's
+    solution is usually still close to feasible-and-good for the new one -
+    shifted forward by however many steps elapsed between the two calls.
+    Confirmed empirically (2026-12-31): 3 consecutive real 5-day
+    naive-mpc-optim calls each took 162-181s with no speedup between them,
+    because nothing here was warm-starting them.
+
+    Thread-safe (same Lock pattern as OptimizationCache) since Supervisor's
+    Gunicorn workers can solve concurrently.
+    """
+
+    _lock = threading.Lock()
+    _key: tuple | None = None
+    _first_step: pd.Timestamp | None = None
+    _dt_h: float | None = None
+    _values: dict[str, float] | None = None
+
+    @classmethod
+    def get(cls, key: tuple) -> tuple[pd.Timestamp, float, dict[str, float]] | None:
+        with cls._lock:
+            if cls._key != key or cls._values is None:
+                return None
+            return cls._first_step, cls._dt_h, cls._values
+
+    @classmethod
+    def set(cls, key: tuple, first_step: pd.Timestamp, dt_h: float, values: dict[str, float]) -> None:
+        with cls._lock:
+            cls._key, cls._first_step, cls._dt_h, cls._values = key, first_step, dt_h, values
+
+
+def _apply_minlp_warm_start(
+    m, key: tuple, first_step: pd.Timestamp, dt_h: float, logger: logging.Logger
+) -> bool:
+    """Seed ``m`` with the previous call's solution, time-shifted to this
+    call's own first step, before ``m.optimize()``. Every per-timestep
+    variable in this module is named "{prefix}_{t}" (or "{prefix}_{j}_{t}"
+    for a per-load one) - t is always the trailing integer, so the old value
+    for a variable named "{prefix}_{t}" is the cached one named
+    "{prefix}_{t + shift}", shift being how many whole steps of dt_h fit
+    between the two calls' first steps. A variable whose shifted name isn't
+    in the cache (the horizon's new tail, or one that didn't exist last
+    time) is simply left for SCIP to fill in itself - createPartialSol
+    accepts a partial assignment by design.
+
+    Deliberately permissive about *whether* to try this (a key mismatch or
+    an unusable shift is never fatal, just skipped) because the real safety
+    net is SCIP's own: addSol only ever accepts a solution that is actually
+    feasible for THIS call's constraints, silently dropping it otherwise -
+    so a stale or wrongly-shifted guess can only cost the (negligible) time
+    spent building it, never bias or break the real result. Any exception
+    here is therefore caught and logged, never raised - this is a pure speed
+    heuristic, not part of correctness.
+
+    Returns whether SCIP actually accepted the warm-started solution (True),
+    purely so the caller/tests can tell - the production call site ignores
+    it, since a False here is already harmless by design (see above).
+    """
+    cached = _MinlpWarmStartCache.get(key)
+    if cached is None:
+        return False
+    old_first_step, old_dt_h, old_values = cached
+    if old_dt_h != dt_h:
+        return False
+    try:
+        shift = round((first_step - old_first_step) / pd.Timedelta(hours=dt_h))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    try:
+        sol = m.createPartialSol()
+        matched = 0
+        all_vars = m.getVars()
+        for var in all_vars:
+            prefix, _, suffix = var.name.rpartition("_")
+            if not prefix or not suffix.lstrip("-").isdigit():
+                continue
+            old_name = f"{prefix}_{int(suffix) + shift}"
+            if old_name in old_values:
+                m.setSolVal(sol, var, old_values[old_name])
+                matched += 1
+        if not matched:
+            m.freeSol(sol)
+            return False
+        accepted = bool(m.addSol(sol))
+        logger.debug(
+            "minlp_scip: warm start offered (%d/%d vars matched, shift=%d steps), accepted=%s",
+            matched,
+            len(all_vars),
+            shift,
+            accepted,
+        )
+        return accepted
+    except Exception as exc:  # pragma: no cover - a speed heuristic, never fatal
+        logger.debug("minlp_scip: warm start skipped (%s)", exc)
+        return False
+
+
+def _save_minlp_warm_start(
+    m, key: tuple, first_step: pd.Timestamp, dt_h: float, has_sol: bool, logger: logging.Logger
+) -> None:
+    """Record this call's solution for the next call's _apply_minlp_warm_start,
+    once there is actually a solution worth reusing. Never fatal - see
+    _apply_minlp_warm_start's own docstring for why a bad cache entry is
+    harmless, not just a saving-side concern."""
+    if not has_sol:
+        return
+    try:
+        best = m.getBestSol()
+        values = {var.name: m.getSolVal(best, var) for var in m.getVars()}
+        _MinlpWarmStartCache.set(key, first_step, dt_h, values)
+    except Exception as exc:  # pragma: no cover - a speed heuristic, never fatal
+        logger.debug("minlp_scip: warm start not saved (%s)", exc)
 
 
 def add_min_on_off_time_constraints(m, binary_var: list, min_on_steps: int, min_off_steps: int) -> None:
@@ -1236,9 +1359,14 @@ def perform_minlp_optimization(
     ) * _COMFORT_SHORTFALL_PENALTY_PER_DEGREE
     m.setObjective(true_cost + comfort_shortfall_cost, "minimize")
 
+    warm_start_key = (n, round(dt_h * 60), k_room, k_ev, num_loads, bool(optim_conf.get("set_use_battery")))
+    first_step = data_opt.index[0]
+    _apply_minlp_warm_start(m, warm_start_key, first_step, dt_h, logger)
+
     m.optimize()
     status_raw = m.getStatus()
     has_sol = m.getNSols() > 0
+    _save_minlp_warm_start(m, warm_start_key, first_step, dt_h, has_sol, logger)
     # Mirror the real MILP path's own status convention exactly (see
     # optimization.py's own "Optimal (Incumbent)" / last_run.OK_OPTIM_STATUSES):
     # SCIP's "gaplimit" is the same situation as HiGHS silently reporting

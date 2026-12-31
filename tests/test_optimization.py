@@ -21939,6 +21939,75 @@ class TestOptimization(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(
         importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
     )
+    def test_minlp_warm_start_reused_on_shifted_horizon(self):
+        """_apply_minlp_warm_start/_save_minlp_warm_start/_MinlpWarmStartCache,
+        tested in isolation like add_min_on_off_time_constraints above (not
+        the full RC/battery/load problem) - the mechanism added so a rolling
+        naive-mpc-optim horizon reuses the previous cycle's solution instead
+        of searching from scratch every time (see the module's own
+        2026-12-31 note: 3 consecutive real 5-day calls took 162-181s each
+        with no speedup, because nothing was warm-starting them).
+
+        Two tiny LPs share the same cache key; model 2's first_step is one
+        dt_h step later than model 1's, mimicking a rolling horizon that
+        moved forward by one real step between calls. Model 2's per-step
+        floor is model 1's shifted by one (same shape, one step later), so
+        model 1's solution, once shifted, is exactly model 2's optimum too -
+        the one thing this test needs to hold for the warm start to be
+        accepted, not just offered."""
+        from pyscipopt import Model, quicksum
+
+        from emhass.optimization_minlp import (
+            _apply_minlp_warm_start,
+            _MinlpWarmStartCache,
+            _save_minlp_warm_start,
+        )
+
+        n = 6
+        dt_h = 0.25  # 15 minutes
+        key = ("test-warm-start-key",)
+        first_step_1 = pd.Timestamp("2026-01-01T00:00:00Z")
+        first_step_2 = first_step_1 + pd.Timedelta(hours=dt_h)
+
+        def build(floor):
+            m = Model("test_warm_start")
+            m.hideOutput()
+            x = [m.addVar(lb=0.0, ub=10.0, name=f"x_{t}") for t in range(n)]
+            for t in range(n):
+                m.addCons(x[t] >= floor[t])
+            m.setObjective(quicksum(x), "minimize")
+            return m, x
+
+        floor_1 = [2.0, 3.0, 1.0, 4.0, 2.5, 0.5]
+        floor_2 = floor_1[1:] + [0.5]  # shifted by one; new tail step repeats the last floor
+
+        _MinlpWarmStartCache._key = None
+        _MinlpWarmStartCache._values = None
+        self.addCleanup(lambda: setattr(_MinlpWarmStartCache, "_key", None))
+        self.addCleanup(lambda: setattr(_MinlpWarmStartCache, "_values", None))
+
+        m1, _x1 = build(floor_1)
+        applied_1 = _apply_minlp_warm_start(m1, key, first_step_1, dt_h, logger)
+        self.assertFalse(applied_1)  # nothing cached yet - the first call is always cold
+        m1.optimize()
+        self.assertGreater(m1.getNSols(), 0)
+        _save_minlp_warm_start(m1, key, first_step_1, dt_h, has_sol=True, logger=logger)
+
+        cached = _MinlpWarmStartCache.get(key)
+        self.assertIsNotNone(cached)
+        self.assertEqual(cached[2]["x_0"], floor_1[0])
+
+        m2, x2 = build(floor_2)
+        applied_2 = _apply_minlp_warm_start(m2, key, first_step_2, dt_h, logger)
+        self.assertTrue(applied_2)  # model 1's x_1..x_5 fit model 2's x_0..x_4 exactly
+        m2.optimize()
+        best2 = m2.getBestSol()
+        for t in range(n):
+            self.assertAlmostEqual(m2.getSolVal(best2, x2[t]), floor_2[t], places=6)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("pyscipopt") is not None, "pyscipopt (optional 'scip' extra) not installed"
+    )
     async def test_weather_curve_minlp_scip_water_loop_charge_cost(self):
         """heating_curve["water_loop_wh_per_c"] (this module's own addition -
         raising the water loop's own temperature costs real energy, not just

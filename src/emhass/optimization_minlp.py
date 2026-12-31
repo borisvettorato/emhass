@@ -817,6 +817,27 @@ def perform_minlp_optimization(
     mip_gap = min(mip_gap, _MAX_EFFECTIVE_REL_GAP)
     m.setRealParam("limits/gap", mip_gap)
     m.setRealParam("limits/absgap", _MAX_ABS_GAP_EUR)
+    # SCIP's OBBT (optimization-based bound tightening) presolver/propagator
+    # solves up to 2 extra LPs per "nonconvex" variable (its own default
+    # scope: propagating/obbt/onlynonconvexvars) to tighten that variable's
+    # bound beyond simple domain propagation - genuinely useful on a model
+    # with a few such variables, but this one has one per timestep (the
+    # Carnot-COP relation's own inv_cop_t, see this module's own docstring on
+    # why it needs a real nonlinear solver at all), so OBBT's own cost scales
+    # with the horizon. Confirmed live (2026-12-31, real room+battery+EV+
+    # phase-balance model, 480 steps / 13656 vars, default settings): OBBT
+    # alone used 171 of the 180s lp_solver_timeout (SCIP's own per-plugin
+    # stats via writeStatisticsJson - the "propagation" time this module logs
+    # is almost entirely this ONE propagator, not the many-rounds domain
+    # propagation capping propagating/maxroundsroot controls, which was tried
+    # first and had zero effect for exactly this reason), while leaving the
+    # dual bound EXACTLY where it already was without it and nodes=1 (the
+    # search never got to actually branch at all). Disabling it freed that
+    # budget entirely to real search: nodes 1 -> 1608, propagation 170s ->
+    # 3s, same unmoved dual bound either way - pure waste for this model's
+    # shape, not a real tradeoff.
+    m.setIntParam("propagating/obbt/freq", -1)
+    m.setIntParam("propagating/obbt/maxprerounds", 0)
 
     T_air = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_air_{t}") for t in range(n)]
     T_mass = [m.addVar(lb=_TEMP_BOUND[0], ub=_TEMP_BOUND[1], name=f"T_mass_{t}") for t in range(n)]
